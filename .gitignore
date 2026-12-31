@@ -1,0 +1,20 @@
+# Dépendances et artefacts locaux
+node_modules/
+coverage/
+*.log
+
+# Configuration privée et sessions
+.env
+.env.*
+!.env.example
+accounts.json
+accounts.json.*.tmp
+auth.json
+.mica/
+*.pem
+*.key
+
+# Fichiers système
+.DS_Store
+Thumbs.db
+Desktop.ini
