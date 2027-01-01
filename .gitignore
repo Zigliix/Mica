@@ -1,6 +1,7 @@
 # Dépendances et artefacts locaux
 node_modules/
 coverage/
+dist/
 *.log
 
 # Configuration privée et sessions

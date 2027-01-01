@@ -7,6 +7,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createWorkspace } from '../src/workspace.js';
+import { runCommand, commandShell } from '../src/tools/run-command.js';
 import { createClient, runAgent } from '../src/agent.js';
 
 async function makeWorkspace(t) {
@@ -21,7 +22,7 @@ test('le CLI démarre sans demande, modèle ni clé', () => {
   const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
   const result = spawnSync(process.execPath, [cli], { env: {}, encoding: 'utf8', timeout: 5000 });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Mica/);
+  assert.match(result.stdout, /Mica Code/);
   assert.match(result.stdout, /\/ls/);
 });
 
@@ -79,12 +80,78 @@ test('le dernier tour n’exécute pas de nouveaux outils', async () => {
   }), /Limite/);
 });
 
+test('write_file protège les modifications concurrentes et vérifie l’accord explicite', async t => {
+  const { workspace } = await makeWorkspace(t);
+  const file = path.join(workspace, 'note.txt');
+  const args = { path: 'note.txt', content: 'proposition' };
+  await fs.writeFile(file, 'original');
+  const execute = await createWorkspace(workspace, async details => {
+    assert.deepEqual(details, { ...args, name: 'write_file', previous: 'original', exists: true });
+    await fs.writeFile(file, 'nouvelle version');
+    return true;
+  });
+  await assert.rejects(execute('write_file', args), /modifié/);
+  const denied = await createWorkspace(workspace, () => 'oui');
+  assert.match((await denied('write_file', args)).error, /refusée/);
+  assert.equal(await fs.readFile(file, 'utf8'), 'nouvelle version');
+  assert.deepEqual(await fs.readdir(workspace), ['note.txt']);
+});
+
+test('les arguments optionnels et les types sont vérifiés avant de lancer un outil', async t => {
+  const { workspace } = await makeWorkspace(t);
+  await fs.writeFile(path.join(workspace, 'test.txt'), 'un\ndeux\ntrois');
+  const execute = await createWorkspace(workspace);
+  const requests = [call('read_directory', {}), call('read_file', { path: 'test.txt', start_line: 2, end_line: 2 }),
+    call('read_file', { path: 'test.txt', start_line: '2' }), call('run_command', { command: 'echo test', approve: true })];
+  await runAgent({ prompt: 'Test', execute, complete: async messages => {
+    if (requests.length) return requests.shift();
+    const results = messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content));
+    assert.equal(results[0].cwd, await fs.realpath(workspace));
+    assert.equal(results[1].content, 'deux\n');
+    assert.match(results[2].error, /Argument invalide/);
+    assert.match(results[3].error, /Argument inconnu/);
+    return answer('OK');
+  } });
+});
+
+test('run_command exige une décision pour chaque commande et rapporte le code de sortie', async t => {
+  const { workspace } = await makeWorkspace(t);
+  let allowed = false;
+  const seen = [];
+  const execute = await createWorkspace(workspace, details => { seen.push(details); return allowed; });
+  const command = 'echo Mica > test.txt';
+  assert.match((await execute('run_command', { command })).error, /refusée/);
+  assert.deepEqual(await fs.readdir(workspace), []);
+  await assert.rejects(execute('run_command', { command: 'echo test\necho suite' }), /seule ligne/);
+  allowed = true;
+  const result = await execute('run_command', { command: 'echo Mica; exit 7' });
+  assert.equal(seen.length, 2);
+  assert.deepEqual(seen[0], { name: 'run_command', command, cwd: await fs.realpath(workspace), shell: commandShell });
+  assert.equal(result.exitCode, 7, result.stderr);
+  assert.equal(result.stdout.trim(), 'Mica');
+  assert.equal(result.timedOut, false);
+  assert.equal(result.truncated, false);
+});
+
+test('run_command limite la sortie, le temps et respecte une interruption', async t => {
+  const { workspace: root } = await makeWorkspace(t);
+  const options = { root, approve: () => true };
+  const result = await runCommand({ command: 'node -e "console.log(123);console.error(String(0).repeat(40000))"' }, options);
+  assert.equal(result.stdout.trim(), '123', result.stderr.slice(0, 100));
+  assert.equal(result.stderr.length, 32768);
+  assert.equal(result.truncated, true);
+  const wait = { command: 'node -e "setTimeout(()=>{},10000)"' };
+  assert.equal((await runCommand(wait, { ...options, timeoutMs: 200 })).timedOut, true);
+  await assert.rejects(runCommand(wait, { ...options, signal: AbortSignal.timeout(200) }), { name: 'TimeoutError' });
+});
+
 test('le client prépare une requête compatible sans connexion réelle', async () => {
   const complete = createClient({ baseUrl: 'https://example.test/v1/', apiKey: 'test', model: 'test-model',
     request: async (url, options) => {
       assert.equal(url.href, 'https://example.test/v1/chat/completions');
       assert.equal(options.headers.Authorization, 'Bearer test');
-      assert.equal(JSON.parse(options.body).tools.length, 3);
+      assert.deepEqual(JSON.parse(options.body).tools.map(tool => tool.function.name).sort(),
+        ['edit_file', 'glob', 'read_directory', 'read_file', 'run_command', 'search_files', 'write_file']);
       return Response.json({ choices: [{ message: answer('OK') }] });
     },
   });

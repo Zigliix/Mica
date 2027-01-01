@@ -125,9 +125,10 @@ export class ChatGPTOAuth {
       throw new Error('Impossible de sauvegarder la session dans %LOCALAPPDATA%\\Mica\\accounts.json.');
     }
   }
-  async #restore(signal) {
+  async restore(signal) {
+    signal.throwIfAborted();
     let credential;
-    try { credential = await this.store?.load(signal); }
+    try { credential = this.#credential ?? await this.store?.load(signal); }
     catch {
       signal.throwIfAborted();
       throw new Error('Session Windows illisible. Choisis « Nouvelle connexion ChatGPT » pour la remplacer.');
@@ -168,7 +169,7 @@ export class ChatGPTOAuth {
   async login(signal, { onStatus, promptRedirect, force = false }) {
     const authSignal = AbortSignal.any([signal, AbortSignal.timeout(5 * 60_000)]);
     authSignal.throwIfAborted();
-    if (!force && await this.#restore(authSignal)) return;
+    if (!force && await this.restore(authSignal)) return;
     const device = this.getDeviceId();
     if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(device)) throw new Error('Identifiant d’installation Mica invalide.');
     const verifier = randomValue();
@@ -193,14 +194,22 @@ export class ChatGPTOAuth {
     if (existing.expires <= Date.now()) {
       const timeout = AbortSignal.timeout(30_000);
       this.#refreshing ??= this.#exchange({ grant_type: 'refresh_token', client_id: existing.clientId,
-        refresh_token: existing.refresh }, signal ? AbortSignal.any([signal, timeout]) : timeout)
+        refresh_token: existing.refresh }, timeout)
         .then(async next => {
           if (this.#credential !== existing) return;
           this.#credential = next;
           await this.#save(next, timeout);
         })
         .finally(() => { this.#refreshing = undefined; });
-      await this.#refreshing;
+      // A child can stop waiting without invalidating the shared refresh for its siblings.
+      if (!signal) await this.#refreshing;
+      else {
+        const { promise, reject } = Promise.withResolvers();
+        const abort = () => reject(signal.reason);
+        signal.addEventListener('abort', abort, { once: true });
+        try { await Promise.race([this.#refreshing, promise]); }
+        finally { signal.removeEventListener('abort', abort); }
+      }
     }
     signal?.throwIfAborted();
     return this.#credential.access;

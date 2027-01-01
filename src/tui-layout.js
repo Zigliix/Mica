@@ -1,4 +1,9 @@
 import { ansiColor, oledPalette } from './terminal-colors.js';
+import { contextFooter } from './context-meter.js';
+import { paintAgents } from './agents-page.js';
+import { paintUsage } from './usage-page.js';
+import { mascot } from './mascot.js';
+import { diffColors, diffStyle } from './diff.js';
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 export const graphemes = text => Array.from(segmenter.segment(text), item => item.segment);
@@ -15,6 +20,51 @@ function width(char) {
   return 1;
 }
 const size = text => graphemes(text).reduce((sum, char) => sum + width(char), 0);
+
+// Scrolling a long conversation should only rewrap new or changed messages.
+const wrappedEntries = new WeakMap();
+const promptX = 2;
+export function entryOffset(entries, target, width) {
+  let offset = 0;
+  for (const entry of entries) {
+    if (entry === target) return offset;
+    offset += messageLines(entry, Math.max(1, width - promptX * 2)).length + 1;
+  }
+}
+function messageLines(entry, columns) {
+  const { label, text } = entry;
+  const cached = wrappedEntries.get(entry);
+  if (cached?.columns === columns && cached.label === label && cached.text === text) return cached.lines;
+  const lines = label ? wrap(label, columns).lines.map(line => [line, label === 'Mica' ? 2 : 1]) : [];
+  if (entry.diff) {
+    for (const row of text.split('\n')) {
+      const style = diffStyle(row);
+      for (const line of wrap(row, columns).lines) lines.push([line, style]);
+    }
+  } else for (const line of wrap(text, columns).lines) lines.push([line, 0]);
+  wrappedEntries.set(entry, { columns, label, text, lines });
+  return lines;
+}
+
+function ellipsize(text, columns, keepEnd = false) {
+  const value = clean(text).replaceAll('\n', '�');
+  if (size(value) <= columns) return value;
+  if (columns <= 1) return columns === 1 ? '…' : '';
+  const chars = graphemes(value);
+  const take = (chars, limit) => {
+    let result = '';
+    for (const char of chars) {
+      limit -= width(char);
+      if (limit < 0) break;
+      result += char;
+    }
+    return result;
+  };
+  if (!keepEnd) return take(chars, columns - 1) + '…';
+  const head = take(chars, Math.floor((columns - 1) / 3));
+  const tail = take(chars.reverse(), columns - 1 - size(head));
+  return head + '…' + graphemes(tail).reverse().join('');
+}
 
 export function wrap(text, columns, caret) {
   const lines = [''];
@@ -40,7 +90,8 @@ export function wrap(text, columns, caret) {
   return { lines, cursor };
 }
 
-const tones = oledPalette.slice(2).map(color => ansiColor(color));
+const tones = [...oledPalette.slice(2).map(color => ansiColor(color)), ...diffColors];
+const background = ansiColor(oledPalette[0], true);
 // Paint each changed row independently; background is set once by the terminal renderer.
 function formatRow(row, styles) {
   let output = '\x1b[22m' + tones[0];
@@ -49,13 +100,13 @@ function formatRow(row, styles) {
     if (!char) return;
     const style = styles[i];
     if (style !== previous) {
-      if (style === 3 || previous === 3) output += style === 3 ? '\x1b[1m' : '\x1b[22m';
-      output += tones[style === 3 ? 0 : style];
+      if (typeof previous === 'string') output += background;
+      output += typeof style === 'string' ? style : tones[style];
       previous = style;
     }
     output += char;
   });
-  return output;
+  return typeof previous === 'string' ? output + background : output;
 }
 
 export function layout(w, h, state) {
@@ -73,21 +124,45 @@ export function layout(w, h, state) {
       if (n === 2) grid[y][x++] = '';
     }
   };
-  const center = (y, text, style) => put(Math.max(0, Math.floor((w - size(text)) / 2)), y, text, w, style);
-  const result = (cursor, maxScroll = 0) => ({
-    rows: grid.map(row => row.join('')), styledRows: grid.map((row, i) => formatRow(row, styles[i])), cursor, maxScroll,
+  const result = (cursor, maxScroll = 0, chatHeight = 0) => ({
+    rows: grid.map(row => row.join('')), styledRows: grid.map((row, i) => formatRow(row, styles[i])), cursor, maxScroll, chatHeight,
   });
+  if (state.agentsPage) {
+    paintAgents(state.agentsPage, w, h, { put, ellipsize, wrap }, state.agentsView);
+    return result(null);
+  }
+  if (state.usagePage) {
+    paintUsage(state.usagePage, w, h, { put, ellipsize, wrap, size });
+    return result(null);
+  }
   if (w < 10 || h < 6) {
     put(0, 0, 'Terminal trop petit', w, 1);
     return result(null);
   }
 
-  const inset = Math.max(2, Math.floor(w * 0.06));
-  const column = Math.min(76, w - inset * 2);
-  const x = Math.floor((w - column) / 2);
-  const promptX = 2;
+  const { model, effort, workspace } = state;
+  const sprite = w >= 28 && h >= 14 ? mascot.full : w >= 20 && h >= 12 ? mascot.compact : [];
+  const brandX = sprite.length ? sprite[0].length + 2 : 1;
+  const titleY = Math.max(0, Math.floor((sprite.length - 1) / 2));
+  const showDetails = h >= 9;
+  const brandHeight = Math.max(sprite.length, titleY + (showDetails ? (workspace ? 3 : 2) : 1));
+  sprite.forEach((row, y) => row.forEach((pixel, i) => {
+    if (pixel) put(1 + i, y, pixel.glyph, 1, pixel.ink);
+  }));
+  put(brandX, titleY, 'Mica Code', 9, 2);
+  if (state.permissionLabel) put(brandX + 10, titleY, `· ${state.permissionLabel}`, w - brandX - 10, 1);
+  if (showDetails) {
+    const width = w - brandX - 1;
+    const modelName = model || 'Modèle non configuré';
+    const reasoning = effort || 'défaut';
+    const summary = `Effort : ${reasoning} · ${modelName}`;
+    const details = size(summary) <= width ? summary : `${reasoning} · ${modelName}`;
+    put(brandX, titleY + 1, ellipsize(details, width), width, 1);
+    if (workspace) put(brandX, titleY + 2, ellipsize(workspace, width, true), width, 1);
+  }
+
   const room = w - promptX * 2;
-  const { input, caret, hint, prefix = '', secret, entries, menu, menuFocus = 0, scroll, model, effort, busy, awaitingApproval } = state;
+  const { input, caret, hint, prefix = '', secret, entries, menu, menuFocus = 0, scroll, busy, awaitingApproval } = state;
   const prefixText = secret ? prefix + '•'.repeat(graphemes(input.slice(0, caret)).length) : prefix + input.slice(0, caret);
   const value = prefix + (secret ? '•'.repeat(graphemes(input).length) : input);
   const isPlaceholder = !value;
@@ -96,37 +171,46 @@ export function layout(w, h, state) {
   const dock = h - 2;
   const py = Math.max(1, dock - promptHeight + 1);
   const start = Math.min(Math.max(0, cursor.y - promptHeight + 1), lines.length - promptHeight);
-  const menuLimit = Math.min(7, Math.max(0, py - 2));
+  const menuLimit = Math.min(Math.max(7, Math.floor(h / 2)), Math.max(0, py - brandHeight - 1));
   const menuStart = Math.max(0, menuFocus - menuLimit + 1);
   const menuLines = menu.slice(menuStart, menuStart + menuLimit);
   const menuY = py - menuLines.length;
-  const chatTop = h >= 15 ? 3 : 1;
+  const chatTop = brandHeight + 1;
   const area = Math.max(0, menuY - chatTop - 1);
   let maxScroll = 0;
 
-  if (!entries.length && menuY >= 4) {
-    const titleY = Math.max(0, Math.min(menuY - 4, Math.floor(h * 0.39)));
-    center(titleY, 'Mica', 3);
-    const modelName = model || 'Modèle non configuré';
-    const combined = `${modelName}  /  ${effort || 'Effort par défaut'}`;
-    if (size(combined) <= w - 2) center(titleY + 2, combined, 1);
-    else for (const [i, line] of wrap(modelName, Math.max(1, w - 2)).lines.slice(0, 2).entries()) center(titleY + 2 + i, line, 1);
-  } else if (entries.length && area) {
-    const transcript = entries.flatMap(({ label, text }, index) => [
-      ...(index ? [['', 0]] : []),
-      ...(label ? wrap(label, column).lines.map(line => [line, label === 'Mica' ? 2 : 1]) : []),
-      ...wrap(text, column).lines.map(line => [line, 0]),
-    ]);
-    if (busy) transcript.push(['', 0], ['Génération… Échap pour interrompre', 1]);
-    maxScroll = Math.max(0, transcript.length - area);
-    const end = transcript.length - Math.min(maxScroll, scroll);
-    const visible = transcript.slice(Math.max(0, end - area), end);
-    visible.forEach(([line, style], i) => put(x, chatTop + i, line, column, style));
+  if (entries.length && area) {
+    const blocks = entries.map(entry => messageLines(entry, room));
+    if (busy) blocks.push([['Génération… Échap : interrompre · Ctrl+G : sous-agents', 1]]);
+    const total = blocks.reduce((sum, block) => sum + block.length + 1, -1);
+    maxScroll = Math.max(0, total - area);
+    const top = Math.max(0, Math.min(maxScroll, state.scrollTop ?? maxScroll - (scroll ?? 0)));
+    let row = -top;
+    for (const block of blocks) {
+      if (row >= area) break;
+      for (let i = Math.max(0, -row); i < block.length && row + i < area; i++) {
+        const [line, style] = block[i];
+        put(promptX, chatTop + row + i, line, room, style);
+      }
+      row += block.length + 1;
+    }
+    if (maxScroll > 0) {
+      const length = Math.max(1, Math.floor(area * area / total));
+      const offset = Math.round(top * (area - length) / maxScroll);
+      for (let i = 0; i < area; i++) {
+        const thumb = i >= offset && i < offset + length;
+        put(w - 1, chatTop + i, thumb ? '┃' : '│', 1, thumb ? 2 : 1);
+      }
+    }
   }
 
   menuLines.forEach((line, i) => put(promptX, menuY + i, line, room, line.startsWith('›') ? 2 : 1));
   lines.slice(start, start + promptHeight).forEach((line, i) => {
     put(promptX, py + i, line, room, isPlaceholder && !awaitingApproval ? 1 : 0);
   });
-  return result({ x: promptX + Math.min(cursor.x, room - 1), y: py + cursor.y - start }, maxScroll);
+  if (state.context) {
+    const footer = contextFooter(state.context, w - 1);
+    put(w - 1 - size(footer), h - 1, footer, size(footer), 1);
+  }
+  return result({ x: promptX + Math.min(cursor.x, room - 1), y: py + cursor.y - start }, maxScroll, area);
 }

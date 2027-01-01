@@ -8,6 +8,9 @@
   },
   "scripts": {
     "start": "node src/cli.js",
+    "build": "node scripts/build-windows.js",
+    "install:windows": "node scripts/install-windows.js",
+    "uninstall:windows": "node scripts/install-windows.js --uninstall",
     "gallery": "node src/gallery.js",
     "test": "node --test"
   }

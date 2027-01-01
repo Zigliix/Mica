@@ -1,48 +1,81 @@
+import path from 'node:path';
 import { emitKeypressEvents } from 'node:readline';
 import process from 'node:process';
-import { runAgent } from './agent.js';
-import { createApiClient, listApiModels, providerDefaults, validateApiUrl } from './providers.js';
-import { ChatGPTAccount } from './chatgpt-account.js';
+import { agentContext, runAgent } from './agent.js';
+import { contextBytes, estimateTokens, measuredInput } from './context-meter.js';
+import { createApiClient } from './providers.js';
+import { createTuiConnection } from './tui-connection.js';
+import { createMouseHandler } from './tui-input.js';
 import { createWorkspace } from './workspace.js';
-import { clean, graphemes, layout } from './tui-layout.js';
+import { createPreferences } from './preferences.js';
+import { createConversations, compactPrompt } from './conversations.js';
+import { usageProvider } from './usage-data.js';
+import { openUsage, usageKey } from './usage-page.js';
+import { createRoutes, createTeam, leaderProfile } from './subagents.js';
+import { agentKey, openAgents, stateLabel } from './agents-page.js';
+import { createUndo } from './undo.js';
+import { automaticAction, parsePermissionMode, permissionModes, riskNotice } from './permissions.js';
+import { clean, entryOffset, graphemes, layout } from './tui-layout.js';
+import { fileDiff } from './diff.js';
 import { ansiColor, oledPalette } from './terminal-colors.js';
 
 const commands = [
   ['/connect', 'Connecter un compte ChatGPT ou une clé API'],
-  ['/model', 'Choisir un modèle'], ['/thinking', 'Changer l’effort de raisonnement'],
+  ['/models', 'Actualiser et filtrer les modèles (ex. /models astra)'], ['/thinking', 'Changer l’effort de raisonnement'],
   ['/settings', 'Afficher les réglages de connexion'],
-  ['/ls', 'Lister les fichiers'], ['/read', 'Lire un fichier'],
-  ['/clear', 'Effacer la conversation'], ['/help', 'Afficher les raccourcis'], ['/exit', 'Quitter'],
+  ['/permissions', 'Choisir les permissions (ask, auto, full)'],
+  ['/pwd', 'Afficher le dossier de travail'], ['/ls', 'Lister les fichiers'], ['/read', 'Lire un fichier'],
+  ['/resume', 'Reprendre une conversation du projet'],
+  ['/agents', 'Sous-agents, tâches et fournisseurs (Ctrl+G)'],
+  ['/usage', 'Consommation par jour, modèle et session'],
+  ['/compact', 'Résumer le contexte actif'], ['/plan', 'Plan en lecture seule (/plan off pour quitter)'],
+  ['/undo', 'Annuler les dernières écritures du projet'],
+  ['/tree', 'Aller à un message du fil actuel'],
+  ['/clear', 'Nouvelle conversation (/new)'], ['/help', 'Afficher les raccourcis'], ['/exit', 'Quitter'],
 ];
-const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
-function modelId(value) {
-  if (!value || /[\s\p{Cc}]/u.test(value)) throw new Error('Saisis un identifiant de modèle sans espaces.');
-  return value;
-}
-function effortValue(value) {
-  const normalized = value.toLowerCase();
-  if (['', 'default', 'défaut'].includes(normalized)) return '';
-  if (levels.includes(normalized)) return normalized;
-  throw new Error(`Effort attendu : default, ${levels.join(', ')}.`);
-}
+const normalizeSearch = value => value.toLowerCase().replace(/[-_\s]+/g, ' ');
 
-export async function startTui({ directory, maxSteps, baseUrl, model }) {
+export async function startTui({ directory, maxSteps, baseUrl, model, permissions, preferencesFile, initialPage, enableAgents = true }) {
   const { stdin, stdout } = process;
+  const workspace = path.resolve(directory);
+  const preferences = createPreferences(workspace, preferencesFile);
   const entries = [];
   const prompts = [];
-  const history = [];
-  let input = '', caret = 0, scroll = 0, maxScroll = 0, promptIndex, draft = '';
-  let config = { mode: 'api', provider: 'openai', baseUrl: baseUrl || providerDefaults.openai, model: model || '', effort: '', key: '' };
+  const conversations = createConversations(workspace, preferencesFile);
+  const undo = createUndo(workspace, preferencesFile);
+  let usagePage = initialPage === 'usage' ? openUsage(conversations.usageSnapshot()) : undefined;
+  const routes = createRoutes();
+  let agentsPage = initialPage === 'agents' ? openAgents() : undefined;
+  let lastTeam, agentsEnabled = enableAgents;
+  const agentsView = () => ({ rows: lastTeam?.rows() ?? [], providers: routes.catalog(), primary: connection.primary,
+    busy: Boolean(active || connecting || approval), enabled: agentsEnabled });
+  let plan = false;
+  let input = '', caret = 0, promptIndex, draft = '';
+  // An unset top follows new output. Scrolling up pins the first visible line.
+  let scrollTop, maxScroll = 0, chatHeight = 0, captureWheel = false;
+  const handleMouse = createMouseHandler(scrollBy);
+  const mouseOn = '\x1b[?1006h\x1b[?1000h', mouseOff = '\x1b[?1000l\x1b[?1006l';
   let setup, chooser, connecting, approval, active, status, lastRows = [], timer, closing = false, paste = false;
-  let deferredPrompt;
   let menuEnabled = true, menuIndex = 0, dirtySize = true;
   let close;
   const done = new Promise(resolve => { close = resolve; });
-  const execute = await createWorkspace(directory, details => {
-    if (!active || active.signal.aborted) return false;
-    add(details.exists ? 'Remplacement proposé' : 'Création proposée', `${details.path}\n\n${details.content}`);
-    // Start at the end of the preview; Page précédente lets the user inspect it.
-    return new Promise(resolve => { approval = resolve; schedule(); });
+  const execute = await createWorkspace(workspace, details => {
+    if (!active || active.signal.aborted || details.signal?.aborted) return false;
+    agentsPage = undefined;
+    const source = details.actor ? details.actor + ' · ' : '';
+    scrollTop = undefined;
+    const command = details.name === 'run_command';
+    if (command) {
+      add(`${source}Commande proposée · ${details.shell}`,
+        `${details.cwd}\nAccès système avec tes droits. Sortie transmise au modèle.\n${riskNotice(details)}\n\n${details.command}`);
+    } else showDiff(details, source + (details.exists ? 'Modification proposée' : 'Création proposée'));
+    return new Promise(resolve => {
+      const abort = () => { if (approval === pending) resolveApproval(false); };
+      const pending = { resolve(value) { details.signal?.removeEventListener('abort', abort); resolve(value); }, command, visible: false };
+      approval = pending;
+      details.signal?.addEventListener('abort', abort, { once: true });
+      schedule();
+    });
   });
   const setInput = text => { input = text; caret = input.length; menuIndex = 0; menuEnabled = true; };
   const add = (label, text) => {
@@ -51,6 +84,40 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
     schedule();
     return entry;
   };
+  function showDiff(details, title) {
+    const entry = add(`${title} · ${details.path}`, fileDiff(details));
+    entry.diff = true;
+  }
+  function savePreference(save) {
+    try { save(); }
+    catch { add('Mica', 'Réglage appliqué, mais impossible de sauvegarder les préférences.'); }
+  }
+  const connection = createTuiConnection({ baseUrl, model, preferences, routes,
+    ui: { add, choose, field, pending, setInput, savePreference,
+      closeMenu() { chooser = setup = undefined; setInput(''); schedule(); },
+      focus(index) { menuIndex = index; }, setStatus(text) { status = text; schedule(); } },
+    onConnectionChange() { conversations.reset(); lastTeam = undefined; refreshContext(); },
+    onModelChange() { lastInput = undefined; },
+    onProviders() { agentsPage = openAgents(); agentsPage.tab = 1; schedule(); },
+    onPrompt(prompt) { void generate(prompt); },
+  });
+  let permissionMode = 'ask';
+  if (permissions !== undefined) permissionMode = parsePermissionMode(permissions);
+  else {
+    try { permissionMode = preferences.permissions(); }
+    catch { permissionMode = 'ask'; }
+  }
+  let idleBytes, requestBytes, lastInput;
+  function refreshContext() {
+    const { messages, availableTools } = agentContext(conversations.history, permissionMode, plan, false, agentsEnabled ? leaderProfile : {});
+    idleBytes = contextBytes(messages, availableTools);
+  }
+  refreshContext();
+  function contextView() {
+    const draft = active || setup || chooser || connecting || approval || input.trimStart().startsWith('/') ? '' : input.trim();
+    return { tokens: estimateTokens(requestBytes ?? idleBytes, draft), last: lastInput,
+      limit: connection.config.models?.find(item => item.id === connection.config.model)?.contextWindow };
+  }
   function matches() {
     if (!menuEnabled || setup || chooser || connecting || approval || !/^\/\S*$/.test(input)) return [];
     return commands.filter(([name]) => name.startsWith(input));
@@ -66,14 +133,16 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
     if (chooser && !menu.length) menu.push('Aucun résultat');
     if ((setup || chooser) && status) menu.unshift(status);
     const frame = layout(stdout.columns ?? 80, stdout.rows ?? 24, {
-      entries, input: approval ? '' : input, caret: approval ? 0 : caret, scroll, menu,
+      usagePage, agentsPage, agentsView: agentsPage && agentsView(), context: !usagePage && !agentsPage && contextView(), entries, input: approval ? '' : input, caret: approval ? 0 : caret, scrollTop, menu,
       menuFocus: menuIndex + (chooser && status ? 1 : 0),
-      model: config.model, effort: config.effort, busy: Boolean(active && !approval), awaitingApproval: Boolean(approval),
-      hint: approval ? '[O] Autoriser  [N / Échap] Refuser' : status || 'Prompt',
+      permissionLabel: plan ? 'Plan · lecture seule' : permissionModes[permissionMode].label,
+      model: connection.config.model, effort: connection.config.effort, workspace, busy: Boolean(active && !approval), awaitingApproval: Boolean(approval),
+      hint: approval ? `[O] ${approval.command ? 'Exécuter la commande' : 'Écrire le fichier'}  [N / Échap] Refuser` : status || 'Prompt',
       prefix: setup ? `${setup.label} : ` : chooser ? `${chooser.title} · ` : '', secret: setup?.secret,
     });
     maxScroll = frame.maxScroll;
-    if (scroll > maxScroll) scroll = maxScroll;
+    chatHeight = frame.chatHeight;
+    if (chatHeight && scrollTop >= maxScroll) scrollTop = undefined;
     let output = '\x1b[?25l' + ansiColor(oledPalette[0], true);
     if (dirtySize) { output += '\x1b[2J'; lastRows = []; dirtySize = false; }
     frame.styledRows.forEach((row, i) => {
@@ -82,10 +151,12 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
     lastRows = frame.styledRows;
     if (frame.cursor) output += `\x1b[${frame.cursor.y + 1};${frame.cursor.x + 1}H\x1b[?25h`;
     stdout.write(output);
+    if (approval) approval.visible = Boolean(frame.cursor);
   }
   function choices() {
-    const filter = input.trim().toLowerCase();
-    return chooser?.items.filter(item => `${item.label} ${item.search || ''}`.toLowerCase().includes(filter)) ?? [];
+    if (!chooser) return [];
+    const filter = normalizeSearch(input.trim());
+    return chooser.items.filter(item => normalizeSearch(item.search || item.label).includes(filter));
   }
   function choose(title, items) {
     setup = undefined;
@@ -95,18 +166,19 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
     schedule();
   }
   function field(label, value, submit, secret = false) {
-    setup = { label, submit, secret };
+    const current = setup = { label, submit, secret };
     chooser = undefined;
     status = undefined;
     setInput(value);
     schedule();
+    return () => { if (setup === current) { setup = undefined; setInput(''); schedule(); } };
   }
   function submitField() {
     const current = setup;
     try { current.submit(input.trim()); }
     catch (error) { status = error.message; if (current.secret) setInput(''); }
   }
-  function pending(label, task) {
+  function pending(label, task, onFailure) {
     const controller = new AbortController();
     connecting = controller;
     status = label;
@@ -117,133 +189,36 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
     void (async () => {
       try { await task(controller.signal); }
       catch (error) {
-        if (deferredPrompt) setInput(deferredPrompt);
-        deferredPrompt = undefined;
         status = controller.signal.aborted ? 'Connexion annulée.' : error.message;
+        onFailure?.(status);
       } finally {
-        connecting = undefined;
+        if (connecting === controller) connecting = undefined;
         schedule();
       }
     })();
   }
-  function connected(next) {
-    if (next.mode !== config.mode || next.baseUrl !== config.baseUrl || next.client !== config.client || next.key !== config.key) {
-      history.length = 0;
-    }
-    config = next;
-    chooser = setup = undefined;
-    setInput('');
-    const prompt = deferredPrompt;
-    deferredPrompt = undefined;
-    status = `Modèle : ${config.model}`;
-    if (prompt) void generate(prompt);
-    schedule();
+  function setPermissions(value) {
+    permissionMode = parsePermissionMode(value);
+    refreshContext();
+    savePreference(() => preferences.setPermissions(permissionMode));
+    const { label, description } = permissionModes[permissionMode];
+    status = `Permissions · ${label} — ${description}`;
   }
-  function pickModel(next) {
-    if (!next.models?.length) throw new Error('Aucun modèle conversationnel dans le catalogue.');
-    choose('Choisir un modèle (filtrer)', next.models.map(item => ({
-      label: `${item.id === next.model ? '• ' : ''}${item.name}${item.name !== item.id ? `  ·  ${item.id}` : ''}`,
-      search: item.id,
-      run: () => connected({ ...next, model: item.id,
-        effort: item.efforts && !item.efforts.includes(next.effort) ? '' : next.effort }),
+  function showPermissions() {
+    choose('Permissions du projet', Object.entries(permissionModes).map(([mode, { label, description }]) => ({
+      label: `${mode === permissionMode ? '• ' : ''}${label} · ${description}`,
+      run: () => setPermissions(mode),
     })));
-    if (next.mode === 'account') status = 'Compte ChatGPT connecté';
-  }
-  function apiCatalog(next) {
-    pending('Chargement du catalogue · Échap pour annuler', async signal => {
-      let models;
-      try { models = await listApiModels(next, signal); }
-      catch (error) {
-        signal.throwIfAborted();
-        if (error.status && ![404, 405, 501].includes(error.status)) throw error;
-      }
-      signal.throwIfAborted();
-      if (models?.length) pickModel({ ...next, models });
-      else field('Catalogue indisponible · identifiant du modèle', next.model, value => {
-        const id = modelId(value);
-        connected({ ...next, model: id, models: [{ id, name: id }] });
-      });
-    });
-  }
-  function connectApi(provider) {
-    field('URL API', config.mode === 'api' && config.provider === provider ? config.baseUrl : providerDefaults[provider], value => {
-      validateApiUrl(value);
-      const origin = new URL(value).hostname;
-      field('Clé API (masquée)', '', key => {
-        if (!key && ['api.openai.com', 'api.anthropic.com'].includes(origin)) throw new Error('Une clé API est requise.');
-        validateApiUrl(value, key);
-        apiCatalog({ mode: 'api', provider, baseUrl: value, key, model: '', effort: '' });
-      }, true);
-    });
-  }
-  function promptRedirect(signal) {
-    return new Promise((resolve, reject) => {
-      signal.throwIfAborted();
-      const cleanup = () => {
-        signal.removeEventListener('abort', abort);
-        if (setup === current) { setup = undefined; setInput(''); schedule(); }
-      };
-      const abort = () => { cleanup(); reject(signal.reason); };
-      field('Lien de retour (si nécessaire)', '', value => {
-        if (!value) return;
-        cleanup();
-        resolve(value);
-      }, true);
-      const current = setup;
-      status = 'Connecte-toi dans le navigateur · Échap pour annuler';
-      signal.addEventListener('abort', abort, { once: true });
-    });
-  }
-  function connectAccount(force = false) {
-    pending('Connexion au compte ChatGPT…', async signal => {
-      const client = new ChatGPTAccount();
-      await client.login(signal, { force, onStatus: message => { status = message; schedule(); }, promptRedirect });
-      status = 'Compte ChatGPT connecté · Chargement des modèles…';
-      schedule();
-      const models = await client.listModels(signal);
-      signal.throwIfAborted();
-      pickModel({ mode: 'account', client, models, model: '', effort: '' });
-    });
-  }
-  function connect(prompt) {
-    deferredPrompt = prompt;
-    choose('Connexion', [
-      { label: 'Compte ChatGPT', run: () => connectAccount() },
-      { label: 'Nouvelle connexion ChatGPT', run: () => connectAccount(true) },
-      { label: 'Clé API', run: () => choose('Type d’API', [
-        { label: 'OpenAI / API compatible', run: () => connectApi('openai') },
-        { label: 'Claude / Anthropic', run: () => connectApi('claude') },
-      ]) },
-    ]);
-  }
-  function showModels() {
-    if (config.models?.length) pickModel(config);
-    else if (config.model) apiCatalog(config);
-    else connect();
-  }
-  function updateEffort(value) {
-    const effort = effortValue(value);
-    const supported = config.models?.find(item => item.id === config.model)?.efforts;
-    if (effort && config.provider === 'claude') throw new Error('Mica ne règle pas l’effort de Claude pour l’instant.');
-    if (effort && supported && !supported.includes(effort)) throw new Error('Ce modèle ne propose pas cet effort.');
-    config.effort = effort;
-    status = `Effort : ${effort || 'par défaut'}`;
-  }
-  function showEffort() {
-    const supported = config.provider === 'claude' ? [] : config.models?.find(item => item.id === config.model)?.efforts || levels;
-    choose('Effort de raisonnement', ['default', ...supported].map(value => ({ label: value, run: () => updateEffort(value) })));
+    menuIndex = Object.keys(permissionModes).indexOf(permissionMode);
   }
   function settings() {
-    const connection = config.mode === 'account' ? 'ChatGPT · OAuth'
-      : config.model ? `${config.provider === 'claude' ? 'Claude' : 'OpenAI'} · ${config.baseUrl}` : 'Non connecté';
     choose('Réglages', [
-      { label: `Connexion · ${connection}`, run: () => connect() },
-      { label: `Modèle · ${config.model || 'non sélectionné'}`, run: showModels },
-      { label: `Raisonnement · ${config.effort || 'default'}`, run: showEffort },
+      ...connection.settingsItems(),
+      { label: `Permissions · ${permissionModes[permissionMode].label}`, run: showPermissions },
     ]);
   }
   function resolveApproval(value) {
-    const resolve = approval;
+    const resolve = approval?.resolve;
     approval = undefined;
     resolve?.(value);
     schedule();
@@ -252,15 +227,95 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
     active?.abort();
     resolveApproval(false);
   }
+  function resumeConversation(filter) {
+    const saved = conversations.list();
+    if (!saved.length) {
+      status = 'Aucune conversation enregistrée pour ce projet.';
+      return;
+    }
+    choose('Reprendre une conversation ↑↓', saved.map(({ label, file }) => ({
+      label,
+      run() {
+        const turns = conversations.resume(file);
+        lastTeam = undefined;
+        lastInput = undefined;
+        refreshContext();
+        entries.length = 0;
+        scrollTop = undefined;
+        for (const { prompt, answer } of turns) {
+          entries.push({ label: 'Toi', text: prompt, role: 'user' }, { label: 'Mica', text: answer, role: 'assistant' });
+        }
+        status = `Conversation reprise · ${turns.length} échange${turns.length > 1 ? 's' : ''}`;
+      },
+    })));
+    setInput(filter);
+  }
+  function showTree(filter) {
+    let turn = 0;
+    const items = entries.filter(entry => entry.role).map(entry => {
+      const question = entry.role === 'user';
+      if (question) turn++;
+      const text = entry.text.replace(/\s+/gu, ' ').trim();
+      const label = `${question ? turn + ' · Toi' : '  └ Mica'} · ${text}`;
+      return {
+        label: label.slice(0, 160), search: label,
+        run() { scrollTop = entryOffset(entries, entry, stdout.columns ?? 80); },
+      };
+    });
+    if (!items.length) { status = 'Aucun message dans cette conversation.'; return; }
+    if (/^[1-9]\d*$/.test(filter)) {
+      const target = items.find(item => item.label.startsWith(filter + ' ·'));
+      if (!target) throw new Error('Numéro d’échange introuvable.');
+      return target.run();
+    }
+    choose('Aller à un message ↑↓', items);
+    setInput(filter);
+  }
   async function generate(prompt) {
+    const compact = prompt === '/compact';
+    const { config } = connection;
     const controller = new AbortController();
     active = controller;
-    scroll = 0;
-    add('Toi', prompt);
-    let response;
+    scrollTop = undefined;
+    add('Toi', prompt).role = 'user';
+    let response, team;
     try {
-      const job = { prompt, execute, maxSteps, history, signal: controller.signal,
+      const changed = undo.begin();
+      const auto = details => {
+        if (details.name === 'run_command') add(permissionModes[permissionMode].label, automaticAction(details));
+        else showDiff(details, (details.actor ? details.actor + ' · ' : '') + 'Écriture automatique');
+      };
+      if (agentsEnabled && !compact) {
+        const primary = connection.registerPrimary();
+        team = createTeam({ routes, primary, execute, maxSteps, permissionMode, plan, signal: controller.signal,
+          onChange: changed, onAutoApprove: auto, onUsage: (raw, meta) => conversations.recordUsage(raw, meta),
+          onUpdate(id, state) {
+            if (id) {
+              lastTeam = team;
+              const row = team.rows().find(r => r.id === id);
+              if (['running','done','failed','cancelled'].includes(state))
+                add('Sous-agent ' + id + ' · ' + stateLabel[state], row.provider + '/' + row.model + ' · ' + row.task.slice(0, 100));
+            }
+            schedule();
+          },
+        });
+      }
+      const job = { prompt: compact ? compactPrompt : prompt, execute, maxSteps, history: conversations.history, signal: controller.signal, permissionMode,
+        compact, plan, onChange: changed, ...(team && { profile: leaderProfile, execute: team.execute, beforeFinal: team.beforeFinal }),
+        onRequestContext(messages, availableTools) {
+          requestBytes = contextBytes(messages, availableTools);
+          schedule();
+        },
+        onUsage(raw) {
+          lastInput = measuredInput(raw);
+          conversations.recordUsage(raw, { model: config.model, provider: usageProvider(config) });
+        },
+        onAutoApprove: auto,
+        onDiscardText() {
+          if (response) { entries.splice(entries.indexOf(response), 1); response = undefined; schedule(); }
+        },
         onText(chunk) {
+          if (team?.pendingReports()) return; // Hide a premature final until the leader has the reports.
           response ??= add('Mica', '');
           response.text += chunk;
           schedule();
@@ -269,55 +324,96 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
           if (text) {
             response ??= add('Mica', '');
             response.text = text;
+            response.role = 'assistant';
           }
           response = undefined;
           schedule();
         },
-        onTool({ phase, name, path, error }) {
-          if (phase === 'start') add('Outil', `${name} ${path}`);
-          else if (error || name === 'write_file') add('Outil', error || `Fichier écrit : ${path}`);
+        onTool({ phase, name, path, error, result }) {
+          if (phase === 'start') add('Outil', name === 'run_command' ? name : `${name} ${path || '.'}`);
+          else if (name === 'run_command' && !error) {
+            const output = [result.stdout, result.stderr].filter(Boolean).join('\n').trimEnd();
+            add(`Commande · code ${result.exitCode ?? 'inconnu'}`, output.slice(0, 4096) +
+              (result.truncated || output.length > 4096 ? '\n… sortie tronquée' : ''));
+          }
+          else if (error || name === 'write_file' || name === 'edit_file') add('Outil', error || `Fichier écrit : ${path}`);
         },
       };
       const answer = config.mode === 'account'
         ? await config.client.run({ ...job, model: config.model, effort: config.effort })
         : await runAgent({ ...job, complete: createApiClient(config) });
-      history.push({ role: 'user', content: prompt }, { role: 'assistant', content: answer });
-      if (history.length > 40) history.splice(0, 2);
+      try {
+        if (compact) { conversations.compact(answer); lastInput = undefined; }
+        else conversations.append(prompt, answer, config.model);
+      }
+      catch { add('Mica', 'Impossible de sauvegarder cet échange sur le disque.'); }
     } catch (error) {
       add('Mica', controller.signal.aborted ? 'Génération interrompue.' : error.message);
     } finally {
+      await team?.close();
       active = undefined;
+      requestBytes = undefined;
+      refreshContext();
       schedule();
     }
   }
   async function submit() {
     const line = input.trim();
+    if (line === '/agents' && !connecting) { setInput(''); agentsPage = openAgents(); schedule(); return; }
     if (!line || active || connecting) return;
     setInput('');
     prompts.push(line);
     promptIndex = undefined;
-    scroll = 0;
     const [command] = line.split(/\s+/, 1);
+    if (command !== '/tree' && command !== '/usage') scrollTop = undefined;
     const arg = line.slice(command.length).trim();
     try {
       if (command === '/exit') close();
-      else if (command === '/clear') { entries.length = 0; history.length = 0; }
-      else if (command === '/connect') connect();
+      else if (command === '/clear' || command === '/new') {
+        entries.length = 0;
+        lastTeam = undefined;
+        conversations.reset();
+        lastInput = undefined;
+        refreshContext();
+        status = 'Nouvelle conversation';
+      }
+      else if (command === '/resume') resumeConversation(arg);
+      else if (command === '/usage') usagePage = openUsage(conversations.usageSnapshot());
+      else if (command === '/undo') {
+        if (plan) throw new Error('Quitte le mode Plan avec /plan off pour annuler des écritures.');
+        pending('Restauration…', async signal => {
+          try { add('Annulation', await undo.restore(execute, signal)); }
+          catch (error) { add('Annulation interrompue', error.message); }
+        });
+      }
+      else if (command === '/plan') {
+        if (arg && !['on','off'].includes(arg)) throw new Error('Usage : /plan [on|off]');
+        plan = arg !== 'off';
+        refreshContext();
+        status = plan ? 'Plan actif · lecture seule · /plan off pour passer à l’édition' : 'Édition activée';
+      }
+      else if (command === '/compact') {
+        if (!conversations.turns.length) throw new Error('Aucun échange à résumer.');
+        if (connection.ready('/compact', false)) await generate('/compact');
+      }
+      else if (command === '/tree') showTree(arg);
+      else if (command === '/connect') connection.connect();
       else if (command === '/settings' || command === '/config') settings();
-      else if (command === '/model') showModels();
-      else if (command === '/thinking') { if (arg) updateEffort(arg); else showEffort(); }
+      else if (command === '/permissions') { if (arg) setPermissions(arg); else showPermissions(); }
+      else if (command === '/models' || command === '/model') connection.showModels(arg);
+      else if (command === '/thinking') { if (arg) connection.updateEffort(arg); else connection.showEffort(); }
       else if (command === '/help') add('Commandes', commands.map(([name, desc]) => `${name}  ${desc}`).join('\n') +
-        '\n\n/connect : Compte ChatGPT ou clé API · /model : catalogue\nEntrée : envoyer ou choisir · Alt+Entrée ou Ctrl+O : nouvelle ligne\nTab : compléter · ↑/↓ : choisir ou rappeler un prompt · Page ↑/↓ : défiler\nCtrl+U : vider le champ · Échap : fermer ou interrompre · Ctrl+C : interrompre ou quitter');
+        '\n\n/connect : Compte ChatGPT ou clé API · /models : catalogue\nEntrée : envoyer ou choisir · Alt+Entrée ou Ctrl+O : nouvelle ligne\nTab : compléter · ↑/↓ : choisir ou rappeler un prompt\nGlisser : sélectionner · F2 : activer/désactiver la molette · Page ↑/↓ : défiler · Ctrl+Début/Fin : début ou fin de la conversation\nCtrl+U : vider le champ · Échap : fermer ou interrompre · Ctrl+C : interrompre ou quitter');
+      else if (command === '/pwd') add('Dossier de travail', workspace);
       else if (command === '/ls') {
-        const result = await execute('list_files', { path: arg || '.' });
+        const result = await execute('read_directory', { path: arg || '.' });
         const list = result.entries.map(entry => entry.name + (entry.type === 'directory' ? '/' : ''));
         add('Fichiers', [...list, ...(result.truncated ? ['…'] : [])].join('\n') || 'Dossier vide.');
       } else if (command === '/read') {
         if (!arg) throw new Error('Usage : /read <fichier>');
         add(arg, (await execute('read_file', { path: arg })).content);
       } else if (command.startsWith('/')) add('Mica', 'Commande inconnue. Tape /help.');
-      else if (!config.model || (config.mode === 'api' && new URL(config.baseUrl).hostname === 'api.openai.com' && !config.key)) connect(line);
-      else await generate(line);
+      else if (connection.ready(line)) await generate(line);
     } catch (error) { add('Mica', error.message); }
     schedule();
   }
@@ -328,7 +424,25 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
     menuIndex = 0;
     menuEnabled = true;
   }
+  function scrollBy(lines) {
+    if (agentsPage) { agentKey(agentsPage, '', { name: lines < 0 ? 'up' : 'down' }, agentsView()); schedule(); return; }
+    if (usagePage) {
+      for (let i = 0; i < Math.min(3, Math.abs(lines)); i++) usageKey(usagePage, '', { name: lines < 0 ? 'up' : 'down' });
+      schedule(); return;
+    }
+    if (!chatHeight) return;
+    const top = Math.max(0, (scrollTop ?? maxScroll) + lines);
+    scrollTop = top >= maxScroll ? undefined : top;
+    schedule();
+  }
   function handle(text, key = {}) {
+    if (!paste && handleMouse(key.sequence)) return;
+    if (!paste && key.name === 'f2' && !key.ctrl && !key.meta) {
+      captureWheel = !captureWheel;
+      stdout.write(captureWheel ? mouseOn : mouseOff);
+      status = captureWheel ? 'Molette active · F2 pour sélectionner du texte' : 'Sélection native active · F2 pour la molette';
+      schedule(); return;
+    }
     if (key.name === 'paste-start') { paste = true; return; }
     if (key.name === 'paste-end') { paste = false; return; }
     if (key.name === 'c' && key.ctrl) {
@@ -337,12 +451,29 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
       else close();
       return;
     }
+    if (!paste && key.ctrl && key.name === 'g' && !setup && !chooser && !connecting && !usagePage) {
+      agentsPage = agentsPage ? undefined : openAgents(); schedule(); return;
+    }
+    if (agentsPage) {
+      if (!paste && !key.ctrl && !key.meta) {
+        const action = agentKey(agentsPage, text, key, agentsView());
+        if (action === 'close') agentsPage = undefined;
+        else if (action === 'attach') { agentsPage = undefined; connection.attachProvider(); }
+        else if (action === 'toggle') { agentsEnabled = !agentsEnabled; refreshContext(); }
+        else if (action?.cancel) lastTeam?.cancel(action.cancel);
+        else if (action?.remove) routes.remove(action.remove);
+      }
+      schedule(); return;
+    }
+    if (usagePage) {
+      if (!paste && !key.ctrl && !key.meta && usageKey(usagePage, text, key) === 'close') usagePage = undefined;
+      schedule(); return;
+    }
     if (key.name === 'escape' && !paste) {
       if (approval) resolveApproval(false);
       else if (connecting) connecting.abort();
       else if (setup || chooser) {
-        setInput(deferredPrompt || '');
-        deferredPrompt = undefined;
+        setInput(connection.cancel() || '');
         setup = chooser = undefined;
         status = undefined;
       } else if (matches().length) menuEnabled = false;
@@ -350,13 +481,18 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
       schedule();
       return;
     }
-    if (key.name === 'pageup' || key.name === 'pagedown') {
-      scroll = Math.max(0, Math.min(maxScroll, scroll + (key.name === 'pageup' ? 1 : -1) * Math.max(1, Math.floor(stdout.rows / 2))));
-      schedule();
+    if (!paste && key.ctrl && (key.name === 'home' || key.name === 'end')) {
+      scrollBy(key.name === 'home' ? -maxScroll : maxScroll);
+      return;
+    }
+    if (!paste && (key.name === 'pageup' || key.name === 'pagedown')) {
+      scrollBy((key.name === 'pageup' ? -1 : 1) * Math.max(1, chatHeight - 1));
       return;
     }
     if (approval) {
-      if (!paste && (key.name === 'o' || key.name === 'n')) resolveApproval(key.name === 'o');
+      if (!paste && !key.ctrl && !key.meta && (key.name === 'n' || (key.name === 'o' && approval.visible))) {
+        resolveApproval(key.name === 'o');
+      }
       return;
     }
     if (connecting && !setup) return;
@@ -422,7 +558,7 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
     process.on('SIGTERM', close);
     stdin.resume();
     entered = true;
-    stdout.write('\x1b[?1049h\x1b[?2004h\x1b[?7l');
+    stdout.write('\x1b[?1049h\x1b[?2004h\x1b[?7l' + mouseOff);
     draw();
     await done;
   } finally {
@@ -437,6 +573,6 @@ export async function startTui({ directory, maxSteps, baseUrl, model }) {
     process.off('SIGTERM', close);
     if (wasPaused || !stdin.listenerCount('keypress')) stdin.pause();
     stdin.setRawMode(Boolean(wasRaw));
-    if (entered) stdout.write('\x1b[0m\x1b[?2004l\x1b[?7h\x1b[?1049l\x1b[?25h');
+    if (entered) stdout.write(mouseOff + '\x1b[0m\x1b[?2004l\x1b[?7h\x1b[?1049l\x1b[?25h');
   }
 }

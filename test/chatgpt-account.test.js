@@ -53,6 +53,123 @@ test('Mica valide le retour OAuth et sert sa page sans passer par Pi', async () 
   assert.equal(await restored.getAccessToken(signal), 'accès-test');
 });
 
+test('restauration silencieuse : pas de navigateur et renouvellement de la session expirée', async () => {
+  const signal = AbortSignal.timeout(3000);
+  let saved;
+  const oauth = new ChatGPTOAuth({
+    store: { load: async () => saved, save: async value => { saved = value; } },
+    launchBrowser() { assert.fail('Pas de connexion interactive'); },
+    async request(_, { body }) {
+      assert.equal(body.get('grant_type'), 'refresh_token');
+      assert.equal(body.get('refresh_token'), 'ancien');
+      return Response.json({ access_token: 'nouveau', refresh_token: 'suite', expires_in: 3600,
+        scope: 'chatgpt.tokens.use.direct' });
+    },
+  });
+  assert.equal(await oauth.restore(signal), false);
+  saved = { access: 'expiré', refresh: 'ancien', clientId: 'test', expires: 0 };
+  assert.equal(await oauth.restore(signal), true);
+  assert.equal(saved.refresh, 'suite');
+  assert.equal(await oauth.getAccessToken(signal), 'nouveau');
+});
+
+test('annuler un sous-agent pendant un refresh partagé ne déconnecte pas un autre appel', async () => {
+  const stored={access:'a',refresh:'r',clientId:'client',expires:Date.now()+60000};
+  const gate=Promise.withResolvers(); let refreshes=0;
+  const oauth=new ChatGPTOAuth({store:{load:async()=>stored,save:async()=>{}},request:async(_,{signal})=>{
+    refreshes++; await gate.promise; signal.throwIfAborted();
+    return Response.json({access_token:'nouveau',refresh_token:'après',expires_in:3600,scope:'chatgpt.tokens.use.direct'});
+  }});
+  const cancel=new AbortController(), sibling=AbortSignal.timeout(3000);
+  assert.equal(await oauth.restore(sibling),true);
+  stored.expires=0;
+  const first=oauth.getAccessToken(cancel.signal), other=oauth.getAccessToken(sibling);
+  cancel.abort(); await assert.rejects(first,{name:'AbortError'});
+  gate.resolve(); assert.equal(await other,'nouveau'); assert.equal(refreshes,1);
+});
+
+test('le catalogue du compte conserve l’ordre et envoie le slug et l’effort sélectionnés à Responses', async () => {
+  const signal = AbortSignal.timeout(3000);
+  const client = new ChatGPTAccount({ oauth: { getAccessToken: async () => 'test' }, async request(url, options) {
+    if (options.method === 'GET') return Response.json({ models: [
+      { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list',
+        supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'].map(effort => ({ effort })) },
+      { slug: 'gpt-hidden', visibility: 'hide' },
+      { slug: 'gpt-6.3-astra', display_name: 'Doublon', visibility: 'list' },
+      { slug: 'autre-modele', display_name: 'Autre', visibility: 'list', supported_reasoning_levels: [] },
+      null, { slug: 'invalide\n', visibility: 'list' },
+    ] });
+    assert.equal(url, 'https://api.openai.com/v1/responses');
+    const body = JSON.parse(options.body);
+    assert.equal(body.model, 'gpt-6.3-astra');
+    assert.deepEqual(body.reasoning, { effort: 'max' });
+    return Response.json({ output: [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }] });
+  } });
+  const models = await client.listModels(signal);
+  assert.equal(client.catalogSource, 'online');
+  assert.deepEqual(models, [
+    { id: 'gpt-6.3-astra', name: 'GPT-6.3-Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    { id: 'autre-modele', name: 'Autre', efforts: [] },
+  ]);
+  const job = { model: models[0].id, prompt: 'Salut', signal };
+  await assert.rejects(client.run({ ...job, effort: 'none' }), /effort/);
+  assert.equal(await client.run({ ...job, effort: 'max' }), 'OK');
+});
+
+test('un rafraîchissement met à jour les efforts et ne rajoute pas les modèles absents ou masqués', async () => {
+  const signal = AbortSignal.timeout(3000);
+  const model = { slug: 'gpt-6.3-astra', visibility: 'list' };
+  const client = new ChatGPTAccount({ oauth: { getAccessToken: async () => 'test' },
+    request: async () => Response.json({ models: [model] }) });
+  assert.equal((await client.listModels(signal)).length, 1);
+  model.supported_reasoning_levels = [{ effort: 'high' }];
+  assert.deepEqual((await client.listModels(signal))[0].efforts, ['high']);
+  await assert.rejects(client.run({ model: model.slug, effort: 'max', prompt: 'Salut', signal }), /effort/);
+  model.visibility = 'hide';
+  assert.deepEqual(await client.listModels(signal), []);
+  assert.equal(client.usingFallback, false);
+});
+
+test('le catalogue ChatGPT distant fournit des modèles utilisables et reste disponible hors ligne', async () => {
+  const signal = AbortSignal.timeout(3000);
+  const requests = [];
+  const client = new ChatGPTAccount({ oauth: { getAccessToken: async () => 'test' }, async request(url, options) {
+    requests.push({ url: String(url), options });
+    if (options.method === 'POST') return Response.json({ output: [
+      { type: 'message', content: [{ type: 'output_text', text: 'OK' }] },
+    ] });
+    if (requests.length > 1) return new Response(null, { status: 403 });
+    return Response.json({ data: [{ id: 'gpt-test' }, { id: 'gpt-image-1' }, { id: 'gpt-test' }] });
+  } });
+  const models = await client.listModels(signal);
+  assert.deepEqual(models.map(item => item.id), ['gpt-test']);
+  assert.equal(requests[0].url, 'https://api.openai.com/v1/models');
+  assert.equal(requests[0].options.method, 'GET');
+  assert.equal(requests[0].options.headers.Authorization, 'Bearer test');
+  assert.equal(requests[0].options.redirect, 'error');
+  assert.equal(client.usingFallback, false);
+  assert.deepEqual(await client.listModels(signal), models);
+  assert.equal(client.usingFallback, true);
+  assert.equal(client.catalogSource, 'cache');
+  assert.equal(await client.run({ model: 'gpt-test', prompt: 'Salut', signal }), 'OK');
+  assert.equal(JSON.parse(requests[2].options.body).model, 'gpt-test');
+  await assert.rejects(client.listModels(AbortSignal.abort()), { name: 'AbortError' });
+  assert.equal(requests.length, 3);
+});
+
+test('un refus du seul catalogue ne bloque pas le compte, une erreur OAuth reste visible', async () => {
+  const signal = AbortSignal.timeout(3000);
+  const oauth = { getAccessToken: async () => 'test' };
+  const client = new ChatGPTAccount({ oauth, request: async () => new Response(null, { status: 401 }) });
+  const models = await client.listModels(signal);
+  assert.ok(models.some(item => item.id === 'gpt-5.4'));
+  assert.ok(models.some(item => item.id === 'gpt-6.3-astra'));
+  assert.equal(client.catalogSource, 'local');
+  assert.equal(client.usingFallback, true);
+  oauth.getAccessToken = async () => { throw new Error('Session expirée'); };
+  await assert.rejects(client.listModels(signal), /Session expirée/);
+});
+
 test('le client ChatGPT utilise seulement les outils Mica et renvoie leur résultat au modèle', async () => {
   const model = 'gpt-5.4';
   const reasoning = { type: 'reasoning', id: 'rs_test', encrypted_content: 'contenu-test' };
@@ -90,7 +207,7 @@ test('le client ChatGPT utilise seulement les outils Mica et renvoie leur résul
   assert.equal(answer, 'Lu.');
   assert.deepEqual(text, ['Lu.']);
   assert.equal(requests.length, 2);
-  assert.deepEqual(requests[0].tools.map(tool => tool.name).sort(), ['list_files', 'read_file', 'write_file']);
+  assert.deepEqual(requests[0].tools.map(tool => tool.name).sort(), ['edit_file', 'glob', 'read_directory', 'read_file', 'run_command', 'search_files', 'write_file']);
   assert.deepEqual(requests[1].input.slice(1), [reasoning, call,
     { type: 'function_call_output', call_id: 'call_1', output: '{"content":"vérifié"}' },
   ]);

@@ -1,19 +1,68 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { autoApproves } from './permissions.js';
+import { fileDiff } from './diff.js';
+import { readDirectory } from './tools/read-directory.js';
+import { readFile } from './tools/read-file.js';
+import { commandShell, runCommand } from './tools/run-command.js';
+import { editFile, writeFile } from './tools/write-file.js';
+import { glob, searchFiles } from './tools/search.js';
 
 const MAX_BYTES = 64 * 1024;
-const MAX_ENTRIES = 100;
+const filePath = { type: 'string', description: 'Path relative to the workspace root.' };
+const line = { type: 'integer', minimum: 1 };
+const offset = { type: 'integer', minimum: 0 };
+const pattern = { type: 'string', description: 'Relative glob, e.g. **/*.js or src/**/*.{js,ts}.' };
 export const tools = [
-  ['list_files', 'List a directory. Use . for the workspace root.', { path: { type: 'string' } }],
-  ['read_file', 'Read a UTF-8 text file (up to 64 KiB).', { path: { type: 'string' } }],
-  ['write_file', 'Replace or create a UTF-8 text file after user approval. Parent must exist.', {
-    path: { type: 'string' }, content: { type: 'string' },
+  ['glob', 'Find files under path (default .). Returns up to 100 workspace-relative paths. Continue with nextOffset.', {
+    pattern, path: filePath, offset,
+  }, ['pattern']],
+  ['search_files', 'Find literal text in UTF-8 files under path (default .). Case sensitive by default. Returns up to 50 matching lines with paths and line numbers. Continue with nextOffset.', {
+    query: { type: 'string' }, path: filePath, glob: pattern, case_sensitive: { type: 'boolean' }, offset,
+  }, ['query']],
+  ['edit_file', 'Replace a unique exact text fragment in an existing UTF-8 file. Include context to disambiguate. Use an empty new_string for deletion. Set replace_all only to change every match.', {
+    path: filePath, old_string: { type: 'string' }, new_string: { type: 'string' }, replace_all: { type: 'boolean' },
+  }, ['path', 'old_string', 'new_string']],
+  ['read_directory', 'Get the absolute directory path and list up to 100 entries. Defaults to the workspace root. Use nextOffset to continue.', {
+    path: filePath, offset,
+  }, []],
+  ['read_file', 'Read UTF-8 text (up to 64 KiB per result). Optional line numbers start at 1 and include both endpoints.', {
+    path: filePath, start_line: line, end_line: line,
+  }, ['path']],
+  ['write_file', 'Replace or create a UTF-8 text file under the active permission policy. Parent must exist.', {
+    path: filePath, content: { type: 'string' },
   }],
-].map(([name, description, properties]) => ({
+  ['run_command', `Assess risk first, then run one non-interactive ${commandShell} command in the workspace. Returns stdout, stderr and exitCode. Timeout 60s.`, {
+    command: { type: 'string' },
+    dangerous: { type: 'boolean', description: 'Set true for potential harm or uncertainty. False allows immediate execution in Auto mode.' },
+    risk_reason: { type: 'string', description: 'When dangerous, explain the potential consequence briefly in the user’s language.' },
+  }, ['command']],
+].map(([name, description, properties, required = Object.keys(properties)]) => ({
   type: 'function', function: { name, description, parameters: {
-    type: 'object', properties, required: Object.keys(properties), additionalProperties: false,
+    type: 'object', properties, required, additionalProperties: false,
   } },
 }));
+
+export function parseToolArguments(name, json, catalog = tools) {
+  const schema = catalog.find(tool => tool.function.name === name)?.function.parameters;
+  if (!schema) throw new Error('Outil inconnu.');
+  const args = JSON.parse(json);
+  if (!args || typeof args !== 'object' || Array.isArray(args) ||
+      !schema.required.every(key => Object.hasOwn(args, key))) throw new Error('Arguments invalides.');
+  for (const [key, value] of Object.entries(args)) {
+    if (!Object.hasOwn(schema.properties, key)) throw new Error('Argument inconnu.');
+    const rule = schema.properties[key];
+    if (rule.enum && !rule.enum.includes(value)) throw new Error(`Valeur invalide : ${key}.`);
+    if (rule.type === 'array') {
+      if (!Array.isArray(value) || value.length > rule.maxItems || !value.every(s => typeof s === 'string')) throw new Error(`Liste invalide : ${key}.`);
+      continue;
+    }
+    if (rule.type === 'integer' ? !Number.isSafeInteger(value) || value < rule.minimum : typeof value !== rule.type) {
+      throw new Error(`Argument invalide : ${key}.`);
+    }
+  }
+  return args;
+}
 
 function allowedPart(value) {
   return value && !value.startsWith('.') && !/[. ]$/.test(value) &&
@@ -58,57 +107,50 @@ export async function createWorkspace(directory, approve) {
     return info;
   }
 
-  return async (name, args) => {
-    const input = args?.path;
-    if (name === 'list_files') {
-      const target = await resolve(input, { allowRoot: true });
-      const entries = [];
-      for await (const entry of await fs.opendir(target)) {
-        if (!allowedPart(entry.name) || !(entry.isDirectory() || entry.isFile())) continue;
-        if (entries.length === MAX_ENTRIES) return { entries, truncated: true };
-        entries.push({ name: entry.name, type: entry.isDirectory() ? 'directory' : 'file' });
+  const context = { root, resolve, allowedPart, checkFile, maxBytes: MAX_BYTES };
+  return async (name, args, { signal, permissionMode = 'ask', onAutoApprove, onChange, actor } = {}) => {
+    signal?.throwIfAborted();
+    let change;
+    const options = { ...context, signal, approve(details) {
+      if (['edit_file', 'write_file'].includes(details.name)) {
+        const { path, previous, content, exists } = details;
+        change = { path, previous, content, exists };
       }
-      return { entries, truncated: false };
-    }
-    if (name === 'read_file') {
-      const target = await resolve(input);
-      await checkFile(target);
-      const handle = await fs.open(target, 'r');
-      try {
-        const buffer = Buffer.alloc(MAX_BYTES + 1);
-        let length = 0;
-        while (length < buffer.length) {
-          const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null);
-          if (!bytesRead) break;
-          length += bytesRead;
+      if (!autoApproves(permissionMode, details)) return approve?.({ ...details, ...(signal && { signal }), ...(actor && { actor }) });
+      onAutoApprove?.(actor ? { ...details, actor } : details);
+      return true;
+    } };
+    switch (name) {
+      case 'glob': return glob(args, options);
+      case 'search_files': return searchFiles(args, options);
+      case 'undo_check':
+      case 'undo_restore': {
+        const target = await resolve(args.path);
+        const { content } = await readFile({ path: args.path }, { ...context, preserveBom: true });
+        if (content !== args.content) throw new Error(`Conflit · ${args.path} a changé depuis l’écriture.\n` +
+          fileDiff({ previous: args.content, content, exists: true }));
+        if (name === 'undo_restore') {
+          if (!args.exists) await fs.unlink(target);
+          else await writeFile({ path: args.path, content: args.previous }, {
+            ...context, approve: details => {
+              if (details.previous !== args.content) throw new Error('Fichier modifié pendant la restauration.');
+              return true;
+            },
+          });
         }
-        if (length > MAX_BYTES) throw new Error('Fichier trop volumineux (64 Kio max).');
-        const bytes = buffer.subarray(0, length);
-        if (bytes.includes(0)) throw new Error('Fichier binaire non pris en charge.');
-        return { content: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
-      } finally {
-        await handle.close();
+        return;
       }
+      case 'edit_file':
+      case 'write_file': {
+        const result = await (name === 'edit_file' ? editFile : writeFile)(args, options);
+        if (result.written) onChange?.(change);
+        return result;
+      }
+      case 'list_files': // Compatibility with older callers.
+      case 'read_directory': return readDirectory(args, options);
+      case 'read_file': return readFile(args, options);
+      case 'run_command': return runCommand(args, options);
+      default: throw new Error('Outil inconnu.');
     }
-    if (name === 'write_file') {
-      const { content } = args;
-      if (typeof content !== 'string' || Buffer.byteLength(content) > MAX_BYTES || content.includes('\0')) {
-        throw new Error('Texte UTF-8 de 64 Kio maximum requis.');
-      }
-      const target = await resolve(input, { allowMissing: true });
-      const exists = Boolean(await checkFile(target, true));
-      if (!(await approve({ path: input, content, exists }))) return { error: 'Écriture refusée par l’utilisateur.' };
-      await resolve(input, { allowMissing: !exists });
-      if (exists) await checkFile(target);
-      const handle = await fs.open(target, exists ? 'r+' : 'wx');
-      try {
-        await handle.writeFile(content, 'utf8');
-        if (exists) await handle.truncate(Buffer.byteLength(content));
-      } finally {
-        await handle.close();
-      }
-      return { written: true };
-    }
-    throw new Error('Outil inconnu.');
   };
 }

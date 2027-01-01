@@ -1,4 +1,5 @@
 import { createClient } from './agent.js';
+import { apiModel } from './model-catalog.js';
 import { tools } from './workspace.js';
 
 export const providerDefaults = { openai: 'https://api.openai.com/v1', claude: 'https://api.anthropic.com/v1' };
@@ -36,17 +37,16 @@ async function request(config, resource, { signal, body, requestFetch = fetch, c
   return response;
 }
 
-export async function listApiModels(config, signal) {
+export async function listApiModels(config, signal, requestFetch) {
   const models = new Map();
   let cursor;
   for (let page = 0; page < 8; page++) {
-    const response = await request(config, 'models', { signal, cursor });
+    const response = await request(config, 'models', { signal, cursor, requestFetch });
     const body = await response.json();
     if (!Array.isArray(body.data)) throw new Error('Le fournisseur ne renvoie pas de catalogue de modèles.');
     for (const item of body.data) {
-      if (typeof item?.id !== 'string' || /[\s\p{Cc}]/u.test(item.id)) continue;
-      if (config.provider === 'openai' && /(?:embedding|moderation|realtime|audio|whisper|tts|image|dall-e|sora|transcribe)/i.test(item.id)) continue;
-      models.set(item.id, { id: item.id, name: item.display_name || item.id });
+      const model = apiModel(item, config.provider);
+      if (model) models.set(model.id, model);
     }
     if (config.provider !== 'claude' || !body.has_more || !body.last_id || body.last_id === cursor) break;
     cursor = body.last_id;
@@ -74,11 +74,13 @@ function anthropicMessages(messages) {
   return chat;
 }
 
-async function claudeMessage(response, onText) {
+async function claudeMessage(response, onText, reportUsage) {
+  let usage;
   let blocks;
   let reason;
   if (!response.headers.get('content-type')?.includes('text/event-stream')) {
     const body = await response.json();
+    usage = body.usage;
     blocks = body.content;
     reason = body.stop_reason;
   } else {
@@ -90,6 +92,7 @@ async function claudeMessage(response, onText) {
       const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
       if (!data) return;
       const item = JSON.parse(data);
+      if (item.message?.usage || item.usage) usage = { ...usage, ...item.message?.usage, ...item.usage };
       if (item.type === 'error') throw new Error('Claude a interrompu le flux.');
       if (item.type === 'content_block_start') {
         blocks[item.index] = { ...item.content_block };
@@ -118,6 +121,7 @@ async function claudeMessage(response, onText) {
       if (!stopped) throw new Error('Flux Claude interrompu avant la fin.');
     } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
   }
+  reportUsage?.(usage);
   if (!Array.isArray(blocks) || !['end_turn', 'stop_sequence', 'tool_use'].includes(reason)) {
     throw new Error('Claude a terminé la réponse avant la fin.');
   }
@@ -130,14 +134,14 @@ async function claudeMessage(response, onText) {
 
 export function createApiClient(config) {
   if (config.provider !== 'claude') return createClient({ baseUrl: config.baseUrl, apiKey: config.key, model: config.model, reasoningEffort: config.effort });
-  return async (messages, { signal, onText } = {}) => {
+  return async (messages, { signal, onText, reportUsage, availableTools = tools } = {}) => {
     const response = await request(config, 'messages', { signal, body: {
       model: config.model, max_tokens: 4096, stream: Boolean(onText), system: messages[0]?.content,
-      messages: anthropicMessages(messages), tools: tools.map(({ function: tool }) => ({
+      messages: anthropicMessages(messages), tools: availableTools.map(({ function: tool }) => ({
         name: tool.name, description: tool.description, input_schema: tool.parameters,
       })),
     } });
-    return claudeMessage(response, onText);
+    return claudeMessage(response, onText, reportUsage);
   };
 }
 
