@@ -1,4 +1,4 @@
-import { runAgent } from './agent.js';
+import { AgentLimitError, defaultMaxSteps, runAgent } from './agent.js';
 import { createApiClient } from './providers.js';
 import { effortLevels } from './model-catalog.js';
 import { add, counts, meter, usageProvider } from './usage-data.js';
@@ -6,8 +6,8 @@ import { contextBytes, estimateTokens, measuredInput } from './context-meter.js'
 
 const READ = ['glob', 'search_files', 'read_directory', 'read_file'];
 const WRITE = ['edit_file', 'write_file'];
-export const limits = Object.freeze({ parallel: 3, tasks: 6, steps: 6, taskChars: 4000, resultChars: 4000,
-  fallbackInputTokens: 48 * 1024, maxInputTokens: 128 * 1024, maxWireBytes: 8 * 1024 * 1024, runtimeMs: 180_000 });
+export const limits = Object.freeze({ parallel: 3, tasks: 6, steps: 32, taskChars: 4000, resultChars: 4000,
+  fallbackInputTokens: 48 * 1024, maxInputTokens: 128 * 1024, maxWireBytes: 8 * 1024 * 1024, runtimeMs: 600_000 });
 
 // A local input allowance, not a declaration of model capacity. Some API catalogues omit it.
 export function inputBudget(window) {
@@ -77,7 +77,7 @@ export function createRoutes() {
   };
 }
 
-export function createTeam({ routes, primary, execute, permissionMode = 'ask', plan = false, maxSteps = 8, signal,
+export function createTeam({ routes, primary, execute, permissionMode = 'ask', plan = false, maxSteps = defaultMaxSteps, signal,
   onChange, onAutoApprove, onUsage, onUpdate = () => {} }) {
   const jobs = new Map(), owners = new Map();
   let active = 0, closed = false, writeTail = Promise.resolve();
@@ -153,7 +153,7 @@ export function createTeam({ routes, primary, execute, permissionMode = 'ask', p
       j.result = clip(answer, limits.resultChars);
       j.state = 'done';
     } catch (e) {
-      j.state = j.controller.signal.aborted ? 'cancelled' : 'failed';
+      j.state = j.controller.signal.aborted ? 'cancelled' : e instanceof AgentLimitError ? 'partial' : 'failed';
       j.result = clip(j.reason || e.message || 'Échec du sous-agent.', limits.resultChars);
     } finally {
       clearTimeout(timer);

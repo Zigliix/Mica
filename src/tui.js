@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { emitKeypressEvents } from 'node:readline';
 import process from 'node:process';
-import { agentContext, runAgent } from './agent.js';
+import { AgentLimitError, agentContext, defaultMaxSteps, runAgent } from './agent.js';
 import { contextBytes, estimateTokens, measuredInput } from './context-meter.js';
 import { createApiClient } from './providers.js';
 import { createTuiConnection } from './tui-connection.js';
@@ -35,7 +35,7 @@ const commands = [
 ];
 const normalizeSearch = value => value.toLowerCase().replace(/[-_\s]+/g, ' ');
 
-export async function startTui({ directory, maxSteps, baseUrl, model, permissions, preferencesFile, initialPage, enableAgents = true }) {
+export async function startTui({ directory, maxSteps = defaultMaxSteps, baseUrl, model, permissions, preferencesFile, initialPage, enableAgents = true }) {
   const { stdin, stdout } = process;
   const workspace = path.resolve(directory);
   const preferences = createPreferences(workspace, preferencesFile);
@@ -54,7 +54,8 @@ export async function startTui({ directory, maxSteps, baseUrl, model, permission
   // An unset top follows new output. Scrolling up pins the first visible line.
   let scrollTop, maxScroll = 0, chatHeight = 0, captureWheel = false;
   const handleMouse = createMouseHandler(scrollBy);
-  const mouseOn = '\x1b[?1006h\x1b[?1000h', mouseOff = '\x1b[?1000l\x1b[?1006l';
+  const mouseOff = '\x1b[?1000l\x1b[?1006l', alternateScroll = '\x1b[?1007h';
+  const mouseOn = '\x1b[?1007l\x1b[?1006h\x1b[?1000h';
   let setup, chooser, connecting, approval, active, status, lastRows = [], timer, closing = false, paste = false;
   let menuEnabled = true, menuIndex = 0, dirtySize = true;
   let close;
@@ -137,7 +138,7 @@ export async function startTui({ directory, maxSteps, baseUrl, model, permission
       menuFocus: menuIndex + (chooser && status ? 1 : 0),
       permissionLabel: plan ? 'Plan · lecture seule' : permissionModes[permissionMode].label,
       model: connection.config.model, effort: connection.config.effort, workspace, busy: Boolean(active && !approval), awaitingApproval: Boolean(approval),
-      hint: approval ? `[O] ${approval.command ? 'Exécuter la commande' : 'Écrire le fichier'}  [N / Échap] Refuser` : status || 'Prompt',
+      hint: approval ? `[O] ${approval.command ? 'Exécuter la commande' : 'Écrire le fichier'}  [N / Échap] Refuser` : status || 'Prompt · Molette + sélection · F2 secours',
       prefix: setup ? `${setup.label} : ` : chooser ? `${chooser.title} · ` : '', secret: setup?.secret,
     });
     maxScroll = frame.maxScroll;
@@ -293,7 +294,7 @@ export async function startTui({ directory, maxSteps, baseUrl, model, permission
             if (id) {
               lastTeam = team;
               const row = team.rows().find(r => r.id === id);
-              if (['running','done','failed','cancelled'].includes(state))
+              if (['running','done','partial','failed','cancelled'].includes(state))
                 add('Sous-agent ' + id + ' · ' + stateLabel[state], row.provider + '/' + row.model + ' · ' + row.task.slice(0, 100));
             }
             schedule();
@@ -348,7 +349,12 @@ export async function startTui({ directory, maxSteps, baseUrl, model, permission
       }
       catch { add('Mica', 'Impossible de sauvegarder cet échange sur le disque.'); }
     } catch (error) {
-      add('Mica', controller.signal.aborted ? 'Génération interrompue.' : error.message);
+      if (error instanceof AgentLimitError && !compact && !controller.signal.aborted) {
+        if (response) entries.splice(entries.indexOf(response), 1);
+        add('Mica · Point d’étape', error.checkpoint).role = 'assistant';
+        try { conversations.append(prompt, error.checkpoint, config.model); }
+        catch { add('Mica', 'Impossible de sauvegarder ce point d’étape.'); }
+      } else add('Mica', controller.signal.aborted ? 'Génération interrompue.' : error.message);
     } finally {
       await team?.close();
       active = undefined;
@@ -403,7 +409,7 @@ export async function startTui({ directory, maxSteps, baseUrl, model, permission
       else if (command === '/models' || command === '/model') connection.showModels(arg);
       else if (command === '/thinking') { if (arg) connection.updateEffort(arg); else connection.showEffort(); }
       else if (command === '/help') add('Commandes', commands.map(([name, desc]) => `${name}  ${desc}`).join('\n') +
-        '\n\n/connect : Compte ChatGPT ou clé API · /models : catalogue\nEntrée : envoyer ou choisir · Alt+Entrée ou Ctrl+O : nouvelle ligne\nTab : compléter · ↑/↓ : choisir ou rappeler un prompt\nGlisser : sélectionner · F2 : activer/désactiver la molette · Page ↑/↓ : défiler · Ctrl+Début/Fin : début ou fin de la conversation\nCtrl+U : vider le champ · Échap : fermer ou interrompre · Ctrl+C : interrompre ou quitter');
+        '\n\n/connect : Compte ChatGPT ou clé API · /models : catalogue\nEntrée : envoyer ou choisir · Alt+Entrée ou Ctrl+O : nouvelle ligne\nTab : compléter · ↑/↓ : défiler ou choisir · Ctrl+↑/↓ : historique des prompts\nMolette : défiler · Glisser : sélectionner · F2 : mode souris compatible, Maj+glisser · Page ↑/↓ : défiler · Ctrl+Début/Fin : début ou fin de la conversation\nCtrl+U : vider le champ · Échap : fermer ou interrompre · Ctrl+C : interrompre ou quitter');
       else if (command === '/pwd') add('Dossier de travail', workspace);
       else if (command === '/ls') {
         const result = await execute('read_directory', { path: arg || '.' });
@@ -439,8 +445,8 @@ export async function startTui({ directory, maxSteps, baseUrl, model, permission
     if (!paste && handleMouse(key.sequence)) return;
     if (!paste && key.name === 'f2' && !key.ctrl && !key.meta) {
       captureWheel = !captureWheel;
-      stdout.write(captureWheel ? mouseOn : mouseOff);
-      status = captureWheel ? 'Molette active · F2 pour sélectionner du texte' : 'Sélection native active · F2 pour la molette';
+      stdout.write(captureWheel ? mouseOn : mouseOff + alternateScroll);
+      status = captureWheel ? 'Molette active · Maj+glisser pour sélectionner · F2 retour' : 'Sélection native active · Molette ou ↑/↓ pour défiler';
       schedule(); return;
     }
     if (key.name === 'paste-start') { paste = true; return; }
@@ -489,6 +495,11 @@ export async function startTui({ directory, maxSteps, baseUrl, model, permission
       scrollBy((key.name === 'pageup' ? -1 : 1) * Math.max(1, chatHeight - 1));
       return;
     }
+    // Windows Terminal sends ordinary cursor keys in alternate-scroll mode.
+    // Treat those as scroll commands before prompt editing, preserving a draft.
+    if (!paste && !captureWheel && !key.ctrl && !key.meta && !key.shift && ['up','down'].includes(key.name) && !setup && !chooser && !matches().length) {
+      scrollBy(key.name === 'up' ? -3 : 3); return;
+    }
     if (approval) {
       if (!paste && !key.ctrl && !key.meta && (key.name === 'n' || (key.name === 'o' && approval.visible))) {
         resolveApproval(key.name === 'o');
@@ -524,7 +535,7 @@ export async function startTui({ directory, maxSteps, baseUrl, model, permission
       const delta = key.name === 'up' ? -1 : 1;
       if (chooser) { if (items.length) menuIndex = (menuIndex + delta + items.length) % items.length; }
       else if (options.length) menuIndex = (menuIndex + delta + options.length) % options.length;
-      else if (prompts.length) {
+      else if (prompts.length && (captureWheel || key.ctrl || key.meta)) {
         if (promptIndex === undefined) { draft = input; promptIndex = prompts.length; }
         promptIndex = Math.max(0, Math.min(prompts.length, promptIndex + delta));
         setInput(prompts[promptIndex] ?? draft);
@@ -558,7 +569,7 @@ export async function startTui({ directory, maxSteps, baseUrl, model, permission
     process.on('SIGTERM', close);
     stdin.resume();
     entered = true;
-    stdout.write('\x1b[?1049h\x1b[?2004h\x1b[?7l' + mouseOff);
+    stdout.write('\x1b[?1049h\x1b[?2004h\x1b[?7l' + mouseOff + alternateScroll);
     draw();
     await done;
   } finally {
@@ -573,6 +584,6 @@ export async function startTui({ directory, maxSteps, baseUrl, model, permission
     process.off('SIGTERM', close);
     if (wasPaused || !stdin.listenerCount('keypress')) stdin.pause();
     stdin.setRawMode(Boolean(wasRaw));
-    if (entered) stdout.write(mouseOff + '\x1b[0m\x1b[?2004l\x1b[?7h\x1b[?1049l\x1b[?25h');
+    if (entered) stdout.write(mouseOff + alternateScroll + '\x1b[0m\x1b[?2004l\x1b[?7h\x1b[?1049l\x1b[?25h');
   }
 }

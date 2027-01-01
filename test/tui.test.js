@@ -228,6 +228,58 @@ test('la molette et les raccourcis parcourent le fil sans injecter de texte dans
   assert.doesNotMatch(output, /21;9[Mm]/);
 });
 
+
+test('défilement natif de Windows Terminal (1007) : molette convertie en flèches et historique Ctrl+flèches', () => {
+  const output = runTui([
+    ['test-local', 'Question-scroll'], ['ligne-39', { raw: ['\x1b[A'] }],
+    ['ligne-21', { raw: ['\x1b[B'] }], ['ligne-39', { raw: ['\x1b[1;5A'] }],
+    ['Question-scroll', { raw: ['\x1b[1;5B'] }], ['Prompt', '/exit'],
+  ], `
+    globalThis.fetch = async () => Response.json({ choices: [{ message: {
+      role: 'assistant', content: Array.from({ length: 40 }, (_, i) => 'ligne-' + String(i).padStart(2, '0')).join('\\n'),
+    } }] });
+  `, { baseUrl:'http://localhost:11434/v1', model:'test-local' });
+  assert.match(output, /\x1b\[\?1007h/);
+  assert.doesNotMatch(output, /\x1b\[\?100[0236]h/);
+});
+
+test('la TUI conserve le point d’étape de la limite pour une continuation explicite, sans rejouer les appels', t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'mica-limit-'));
+  t.after(() => rmSync(dir, {recursive:true,force:true}));
+  const options = { baseUrl:'http://localhost:11434/v1', model:'test-local', maxSteps:3,
+    preferencesFile:path.join(dir,'preferences.json') };
+  runTui([
+    ['test-local','Audit début'], ['Dernières opérations consignées', '/exit'],
+  ], `
+    let n=0;
+    globalThis.fetch=async(_, opts)=>{
+      const b=JSON.parse(opts.body);
+      if(++n===3){
+        if(b.tools?.length) throw Error('Synthèse avec outils interdite');
+        return Response.json({choices:[{message:{role:'assistant',content:'Étape validée, reste B.'}}]});
+      }
+      return Response.json({choices:[{message:{role:'assistant',tool_calls:[{type:'function',id:'r'+n,function:{
+        name:'read_file',arguments:JSON.stringify({path:'README.md',start_line:n,end_line:n})}}]}}]});
+    };
+  `,options);
+  const store=createConversations('.',options.preferencesFile);
+  assert.equal(store.list().length,1);const [turn]=store.resume(store.list()[0].file);
+  assert.equal(turn.prompt,'Audit début');assert.match(turn.answer,/Étape validée, reste B/);assert.match(turn.answer,/2 appels traités/);
+  runTui([
+    ['test-local','/resume'], ['Reprendre une conversation',''], ['Conversation reprise','Continue sans répéter'],
+    ['Suite B finie','/exit'],
+  ], `
+    let n=0;
+    globalThis.fetch=async(_,opts)=>{
+      if(++n!==1)throw Error('Appel répété');
+      const b=JSON.parse(opts.body);
+      if(!b.messages.some(m=>m.role==='assistant'&&m.content?.includes('Étape validée, reste B')))throw Error('Point perdu');
+      return Response.json({choices:[{message:{role:'assistant',content:'Suite B finie'}}]});
+    };
+  `,options);
+  assert.equal(store.resume(store.list()[0].file).length,2);
+});
+
 test('/models restaure le compte et /model actualise la liste sans repasser par la connexion', () => {
   const output = runTui([
     ['Modèle non configuré', '/models'], ['gpt-test-1', ''], ['Modèle : gpt-test-1', '/model'],

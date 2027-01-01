@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { parseToolArguments, tools } from './workspace.js';
 import { systemPrompt } from './permissions.js';
 
@@ -99,70 +99,168 @@ export function agentContext(history, permissionMode, plan, compact = false, pro
     availableTools: compact ? [] : [...tools.filter(t => (!plan || ['read_file','read_directory','glob','search_files'].includes(t.function.name)) && (!profile.allow || profile.allow.includes(t.function.name))), ...(profile.extraTools ?? [])] };
 }
 
-export async function runAgent({ prompt, complete, execute, maxSteps = 8, signal, onText, onMessage, onTool, history = [],
+export const defaultMaxSteps = 64;
+export const maxAgentSteps = 128;
+export function validateMaxSteps(value) {
+  if (!Number.isInteger(value) || value < 1 || value > maxAgentSteps) {
+    throw Error(`--max-steps doit être un entier entre 1 et ${maxAgentSteps}.`);
+  }
+  return value;
+}
+
+// A limit is a checkpoint, not a successful answer. Keep it in the conversation so
+// the next explicit user turn can continue without replaying calls from this run.
+export class AgentLimitError extends Error {
+  constructor(checkpoint) {
+    super(checkpoint);
+    this.name = 'AgentLimitError';
+    this.checkpoint = checkpoint;
+  }
+}
+const digest = value => createHash('sha256').update(value).digest('hex');
+const fingerprint = (name, args, raw) => digest(name + '\n' + (args
+  ? JSON.stringify(Object.fromEntries(Object.entries(args).sort(([a],[b]) => a.localeCompare(b))))
+  : raw));
+const shortLabel = s => String(s ?? '').replace(/[\p{Cc}]/gu, ' ').slice(0, 180);
+function receipt(name, args, result) {
+  const subject = args?.path ? ' ' + shortLabel(args.path) : name === 'agent_manage' ? ' ' + shortLabel(args?.action) : '';
+  const outcome = result?.error ? 'échec/refus' : result?.written ? 'écrit' :
+    Number.isInteger(result?.exitCode) ? 'code ' + result.exitCode : name === 'agent_spawn' && result?.id
+      ? 'lancé ' + shortLabel(result.id) : 'résultat obtenu';
+  return name + subject + ' : ' + outcome;
+}
+
+export async function runAgent({ prompt, complete, execute, maxSteps = defaultMaxSteps, signal, onText, onMessage, onTool, history = [],
   permissionMode = 'ask', onAutoApprove, onUsage, onRequestContext, onChange, plan = false, compact = false, profile = {}, beforeFinal, onDiscardText }) {
-  if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 50) throw new Error('maxSteps doit être compris entre 1 et 50.');
+  validateMaxSteps(maxSteps);
   const { messages, availableTools } = agentContext(history, permissionMode, plan, compact, profile);
   messages.push({ role: 'user', content: prompt });
+  const receipts = [], reports = new Map(), handled = new Map();
+  let actions = 0, lastBatch, stalled = 0, stopping;
+  function collectReports(rows) {
+    for (const row of rows ?? []) {
+      if (typeof row?.id === 'string' && typeof row.result === 'string')
+        reports.set(row.id, shortLabel(row.id) + ' (' + shortLabel(row.state) + ') : ' + row.result.slice(0, 4000));
+    }
+  }
+  async function join() {
+    const pending = await beforeFinal?.();
+    signal?.throwIfAborted();
+    if (!pending) return false;
+    collectReports(pending.reports);
+    const id = 'call_' + randomUUID();
+    messages.push({ role: 'assistant', content: null, [localJoin]: true, tool_calls: [
+      { type: 'function', id, function: { name: 'agent_manage', arguments: '{"action":"wait"}' } },
+    ] }, { role: 'tool', tool_call_id: id, content: JSON.stringify({ agents: pending.reports }) });
+    return true;
+  }
+  function checkpoint(reason, summary) {
+    const trail = receipts.length ? '\n\nDernières opérations consignées (' + actions + ' appels traités au total) :\n' +
+      receipts.map(r => '- ' + r).join('\n') : '';
+    const report = !summary && reports.size ? '\n\nRapports collectés :\n' + [...reports.values()].join('\n') : '';
+    return new AgentLimitError(reason + (summary ? '\n\nPoint d’étape du modèle :\n' + summary : '') + trail + report +
+      '\n\nLes actions déjà exécutées restent appliquées. Pour poursuivre, vérifie l’état actuel et demande de continuer les étapes restantes, sans relancer les opérations réussies.');
+  }
   for (let step = 0; step < maxSteps; step++) {
     signal?.throwIfAborted();
-    onRequestContext?.(messages, availableTools);
-    let usage;
-    let message;
+    // Reserve the final request for synthesis and collect children first. A
+    // repeating, unchanged batch can trigger the same bounded finish earlier.
+    const reason = stopping ?? (step === maxSteps - 1 ? 'Limite d’itérations (' + maxSteps + ' appels modèle) atteinte.' : undefined);
+    const finalOnly = Boolean(reason);
+    if (finalOnly) await join();
+    const requestTools = finalOnly ? [] : availableTools;
+    const requestMessages = finalOnly ? [
+      { ...messages[0], content: messages[0].content + '\nDernier appel autorisé, sans outils. Réponds maintenant en signalant précisément ce qui est terminé, ce qui ne l’est pas, les vérifications faites et les étapes restantes. Ne prétends pas avoir achevé une action non effectuée.' },
+      ...messages.slice(1),
+    ] : messages;
+    let usage, message, attempted = false;
     try {
-      message = await complete(messages, { signal, onText, availableTools,
+      onRequestContext?.(requestMessages, requestTools);
+      attempted = true;
+      message = await complete(requestMessages, { signal, onText: finalOnly && step > 0 ? undefined : onText, availableTools: requestTools,
         reportUsage: onUsage && (value => { if (value) usage = value; }) });
-    } finally { onUsage?.(usage); }
-    signal?.throwIfAborted();
-    if (message?.role !== 'assistant') throw new Error('Réponse API inattendue.');
-    const calls = message.tool_calls ?? [];
-    if (!Array.isArray(calls) || calls.length > 10) throw new Error('Liste d’appels d’outils invalide ou trop longue.');
-    if (!calls.length && beforeFinal) {
-      const pending = await beforeFinal();
+    } catch (error) {
       signal?.throwIfAborted();
-      if (pending) {
-        onDiscardText?.();
-        if (step === maxSteps - 1) { onMessage?.(pending.fallback); return pending.fallback; }
-        const id = 'call_' + randomUUID();
-        messages.push({ role: 'assistant', content: null, [localJoin]: true, tool_calls: [
-          { type: 'function', id, function: { name: 'agent_manage', arguments: '{"action":"wait"}' } },
-        ] }, { role: 'tool', tool_call_id: id, content: JSON.stringify({ agents: pending.reports }) });
-        continue;
+      if (finalOnly && step > 0) throw checkpoint(reason + ' Synthèse indisponible : ' + error.message);
+      throw error;
+    } finally { if (attempted) onUsage?.(usage); }
+    signal?.throwIfAborted();
+    if (message?.role !== 'assistant') {
+      if (finalOnly && step > 0) throw checkpoint(reason + ' Synthèse invalide.');
+      throw Error('Réponse API inattendue.');
+    }
+    const calls = message.tool_calls ?? [];
+    if (!Array.isArray(calls) || calls.length > 10) {
+      if (finalOnly && step > 0) throw checkpoint(reason + ' La synthèse a renvoyé des appels d’outils invalides.');
+      throw Error('Liste d’appels d’outils invalide ou trop longue.');
+    }
+    if (finalOnly) {
+      // No new call is ever executed here, even when a compatible provider
+      // ignores the empty tools list. A first, tool-free response is normal.
+      if (!calls.length && typeof message.content === 'string' && message.content.trim() && (step === 0 || !availableTools.length)) {
+        onMessage?.(message.content);
+        return message.content;
       }
+      throw checkpoint(reason, typeof message.content === 'string' ? message.content.trim() : '');
+    }
+    if (!calls.length && beforeFinal && await join()) {
+      onDiscardText?.();
+      continue;
     }
     onMessage?.(message.content ?? '');
     if (!calls.length) {
-      if (typeof message.content !== 'string' || !message.content.trim()) throw new Error('Le modèle n’a pas donné de réponse textuelle.');
+      if (typeof message.content !== 'string' || !message.content.trim()) throw Error('Le modèle n’a pas donné de réponse textuelle.');
       return message.content;
     }
     if (!calls.every(call => call?.type === 'function' && typeof call.id === 'string' &&
-      typeof call.function?.name === 'string' && typeof call.function.arguments === 'string')) {
-      throw new Error('Appel d’outil invalide.');
-    }
-    if (step === maxSteps - 1) {
-      // Do not execute new actions at the limit; recover reports from already-started work.
-      const pending = await beforeFinal?.();
-      signal?.throwIfAborted();
-      if (pending) { onMessage?.(pending.fallback); return pending.fallback; }
-      break;
+      typeof call.function?.name === 'string' && typeof call.function.arguments === 'string') ||
+      new Set(calls.map(c => c.id)).size !== calls.length) {
+      throw Error('Appel d’outil invalide ou identifiant en double.');
     }
     messages.push({ role: 'assistant', content: message.content ?? null, tool_calls: calls });
+    const batch = [];
     for (const call of calls) {
       signal?.throwIfAborted();
-      let result;
-      let args;
+      let result, args, replayed = false;
+      const name = call.function.name;
+      let key = fingerprint(name, undefined, call.function.arguments);
       try {
-        if (!availableTools.some(t => t.function.name === call.function.name)) throw new Error('Outil indisponible dans ce mode.');
-        args = parseToolArguments(call.function.name, call.function.arguments, availableTools);
-        onTool?.({ phase: 'start', name: call.function.name, path: args.path });
-        result = await execute(call.function.name, args, { signal, permissionMode, onAutoApprove, onChange });
+        if (!requestTools.some(t => t.function.name === name)) throw Error('Outil indisponible dans ce mode.');
+        args = parseToolArguments(name, call.function.arguments, requestTools);
+        key = fingerprint(name, args);
+        const effect = ['write_file','edit_file','run_command','agent_spawn'].includes(name) ||
+          name === 'agent_manage' && args.action === 'stop';
+        const previous = effect && handled.get(call.id);
+        if (previous) {
+          if (previous.key !== key) throw Error('Identifiant d’action déjà utilisé : aucune nouvelle action exécutée.');
+          result = previous.result;
+          replayed = true;
+        } else {
+          onTool?.({ phase: 'start', name, path: args.path });
+          // A repeated delivery of the same approved operation cannot cause a second execution.
+          if (effect) handled.set(call.id, { key, result: { error: 'Résultat précédent incertain. Vérifie l’état avant toute nouvelle action.' } });
+          result = await execute(name, args, { signal, permissionMode, onAutoApprove, onChange });
+          if (effect) handled.set(call.id, { key, result });
+        }
       } catch (error) {
         result = { error: error.code ? `Erreur fichier : ${error.code}` : error.message };
       }
       signal?.throwIfAborted();
-      onTool?.({ phase: 'end', name: call.function.name, path: args?.path, error: result.error, result });
-      messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
+      if (!replayed) {
+        onTool?.({ phase: 'end', name, path: args?.path, error: result.error, result });
+        actions++;
+        receipts.push(receipt(name, args, result));
+        if (receipts.length > 20) receipts.shift();
+        if (name === 'agent_manage' && args?.action === 'wait') collectReports(result.agents);
+      }
+      const output = JSON.stringify(result);
+      batch.push(digest(key + '\n' + output));
+      messages.push({ role: 'tool', tool_call_id: call.id, content: output });
     }
+    const progress = batch.sort().join(':');
+    stalled = progress === lastBatch ? stalled + 1 : 0;
+    lastBatch = progress;
+    if (stalled >= 1) stopping = 'Limite de sécurité : boucle d’outils sans nouveau résultat détectée.';
   }
-  throw new Error('Limite d’itérations atteinte sans réponse finale. Des actions déjà approuvées ont pu être effectuées.');
+  throw checkpoint('Limite d’itérations atteinte.');
 }

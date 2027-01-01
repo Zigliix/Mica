@@ -1,6 +1,6 @@
 import { number, total } from './usage-data.js';
 
-export const stateLabel = { queued: 'en attente', running: 'en cours', stopping: 'arrêt demandé', cancelled: 'annulé', done: 'terminé', failed: 'échec' };
+export const stateLabel = { queued: 'en attente', running: 'en cours', stopping: 'arrêt demandé', cancelled: 'annulé', done: 'terminé', partial: 'rapport partiel', failed: 'échec' };
 const live = state => ['queued', 'running'].includes(state);
 export const openAgents = () => ({ tab: 0, index: 0, scroll: 0, height: 1, detail: false });
 

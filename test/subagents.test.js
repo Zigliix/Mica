@@ -191,7 +191,7 @@ test('budget du contexte, tours, rapport tronqué, échec sans repli vers une au
   const rows=(await wait(team)).agents;
   assert.equal(rows[0].result.length<=4000,true); assert.match(rows[0].result,/tronqué/);
   assert.equal(reads,1); assert.match(rows[1].result,/Budget de contexte/);
-  assert.equal(loop,limits.steps); assert.match(rows[2].result,/itérations/);
+  assert.equal(loop,3); assert.equal(rows[2].state,'partial'); assert.match(rows[2].result,/boucle d’outils/);
   assert.equal(rows[3].state,'failed'); assert.match(rows[3].result,/429/);
 });
 

@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import process from 'node:process';
 import { createRoutes, createTeam, leaderProfile } from './subagents.js';
+import { AgentLimitError, defaultMaxSteps, validateMaxSteps } from './agent.js';
 import { stateLabel } from './agents-page.js';
 import { createWorkspace } from './workspace.js';
 import { createPreferences } from './preferences.js';
@@ -24,20 +25,21 @@ async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     help: { type: 'boolean', short: 'h' },
     workspace: { type: 'string', default: '.' },
-    'max-steps': { type: 'string', default: '8' },
+    'max-steps': { type: 'string', default: String(defaultMaxSteps) },
     'base-url': { type: 'string' },
     model: { type: 'string' },
     permissions: { type: 'string' },
     'no-agents': { type: 'boolean', default: false },
   } });
   if (values.help) {
-    console.log('Usage : ' + (isSea() ? 'mica' : 'npm start --') + ' [--workspace chemin] [--max-steps 8] [--base-url URL] [--model nom] [--no-agents] [--permissions ask|auto|full] ["Ta demande"]');
+    console.log('Usage : ' + (isSea() ? 'mica' : 'npm start --') + ' [--workspace chemin] [--max-steps 64] [--base-url URL] [--model nom] [--no-agents] [--permissions ask|auto|full] ["Ta demande"]');
     console.log(help);
     return;
   }
+  const maxSteps = validateMaxSteps(Number(values['max-steps']));
   const initialPrompt = positionals.join(' ').trim();
   if ((!initialPrompt || ['/usage','/agents'].includes(initialPrompt)) && process.stdin.isTTY && process.stdout.isTTY && process.env.TERM !== 'dumb') {
-    return startTui({ directory: values.workspace, maxSteps: Number(values['max-steps']),
+    return startTui({ directory: values.workspace, maxSteps,
       baseUrl: values['base-url'], model: values.model, permissions: values.permissions, initialPage: initialPrompt.slice(1), enableAgents: !values['no-agents'] });
   }
   // Explicit slash command also works in scripts/pipes, without credentials or raw mode.
@@ -119,7 +121,7 @@ async function main() {
         catch { console.error('Impossible de sauvegarder le modèle.'); }
       }
     }
-    const changed = undo?.begin(), maxSteps = Number(values['max-steps']);
+    const changed = undo?.begin();
     const auto = details => {
       console.error(plain((details.actor ? details.actor + ' · ' : '') + automaticAction(details)));
       if (interactive && details.name !== 'run_command') console.error(terminalDiff(details, plain, true));
@@ -135,6 +137,11 @@ async function main() {
       answer = await routes.resolve(primary).run({ prompt, execute: team?.execute ?? execute, permissionMode, signal: exit.signal, compact, plan,
         ...(team && { profile: leaderProfile, beforeFinal: team.beforeFinal }), onUsage: counted && (raw => counted(raw, { model: activeModel, provider: activeProvider })),
         onChange: changed, history: conversations?.history, onAutoApprove: auto, maxSteps });
+    } catch (error) {
+      if (!(error instanceof AgentLimitError)) throw error;
+      if (compact) throw error; // Never replace a complete history with an interrupted compaction.
+      answer = error.checkpoint;
+      if (!interactive) process.exitCode = 1;
     } finally { await team?.close(); }
     console.log(plain(answer));
     try { if (compact) conversations.compact(answer); else conversations?.append(prompt, answer, activeModel); }

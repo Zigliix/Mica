@@ -65,9 +65,10 @@ The local JSON files contain prompts and final answers in plain text, including 
 | Enter | Send |
 | Shift+Enter (if supported by the terminal), Alt+Enter, or Ctrl+O | New line |
 | `/`, then Tab | Open the command menu and autocomplete |
-| Up / Down | Select a command or browse previous prompts |
+| Up / Down | Scroll the conversation or select a menu item. Ctrl+Up / Ctrl+Down recalls previous prompts. |
 | Drag with the left mouse button | Select text normally; use the terminal’s copy shortcut (Ctrl+Shift+C in Windows Terminal). |
-| F2 | Toggle mouse-wheel scrolling for Mica (three lines per notch). Press F2 again for native selection. |
+| Mouse wheel | Scroll in the normal selection mode in terminals supporting alternate-scroll (including current Windows Terminal). |
+| F2 | Compatibility mouse reporting if the wheel does not work. Hold Shift while dragging to select text, or press F2 again. |
 | Page Up / Page Down | Scroll one screen with a line of overlap |
 | Ctrl+Home / Ctrl+End | Jump to the first message or return to live output |
 | Escape | Close a menu, reject a write or command, or interrupt generation |
@@ -93,7 +94,7 @@ In Auto, the same model proposes the command and estimates the risk in the tool 
 - `run_command` runs one non-interactive command from the workspace using Bash, Git Bash on Windows, or Windows PowerShell when Git Bash is unavailable. It reports the exit code and up to 32 KiB each of stdout and stderr. The timeout is 60 seconds.
 - **Commands run with your OS permissions and can access files outside the workspace or use the network.** Use Full Access only with trusted projects and providers.
 - **File and directory reads are automatic. Tool results, including command output, are sent to the model provider.** Use a dedicated workspace without secrets.
-- The default limit is eight model requests per prompt (`--max-steps` accepts 1–50). Changing providers or connection settings may clear the active context. Saved conversations remain available through `/resume`.
+- The default limit is 64 model requests per prompt (`--max-steps` accepts 1–128). Ordinary short requests still finish immediately. The last request is reserved for a tool-free point-in-time summary. Repeated identical tool batches without new results trigger an earlier safe stop. If stopped, the conversation retains a checkpoint; explicitly ask to continue from it, verifying existing changes first. Changing providers or connection settings may clear the active context. Saved conversations remain available through `/resume`.
 
 The bottom-right **Contexte** meter estimates the input for the next request (instructions, enabled tool definitions, retained history and your draft). During a request it estimates the input actually being processed, including tool results for that step. `~` means a local UTF-8 size estimate, not the model's tokenizer. The denominator and percentage appear only when the model catalog declares its context window; `?` means unknown. **Dernier envoi** shows the last input-token count reported by the provider for the current model/session, including cached input. This measures a single request, not the cumulative totals in `/usage`.
 
@@ -105,7 +106,7 @@ For example: “Run two reviews in parallel: use Claude for the CLI and ChatGPT 
 - Set the leader with `/connect`. In `/agents`, **a** authorizes a secondary provider; **d** removes it from the providers tab. One session slot per type: ChatGPT account, OpenAI/compatible API, Anthropic API. API keys stay in memory and never appear in tool payloads. An authorized provider receives its assigned task and the project files its child reads, not the leader's conversation history.
 - The leader may choose any model in the authorized catalog and a supported reasoning effort; Mica does not set Claude effort. Missing routes are refused rather than silently substituted.
 - Children are read-only unless assigned exact files. Writes retain the active permission policy, run one at a time, and share the leader's undo group in the interactive session. No child shell, nested delegation, or edits in Plan mode. Cancellation does not roll back completed writes.
-- Per request: **3 running**, **6 total**, up to **6 model calls per child** (fewer with a lower `--max-steps`), a **3-minute timeout** after leaving the queue, reports up to **4,000 characters**. The latest delegated batch stays in memory. Measured calls are stored in the conversation’s `/usage` totals under their actual provider and model.
+- Per request: **3 running**, **6 total**, up to **32 model calls per child** (fewer with a lower `--max-steps`), a **10-minute timeout** after leaving the queue, reports up to **4,000 characters**. The latest delegated batch stays in memory. Measured calls are stored in the conversation’s `/usage` totals under their actual provider and model.
 - **e** toggles delegation for subsequent requests. `--no-agents` starts without delegation tools. Non-interactive CLI runs use only the endpoint/model explicitly supplied; use the TUI to enable additional providers.
 
 ## Local usage dashboard
